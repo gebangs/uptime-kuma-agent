@@ -22,12 +22,13 @@
 #    kuma-agent.sh security        # lihat event keamanan yang belum ditinjau
 #    sudo kuma-agent.sh ack "..."  # tandai sudah ditinjau (wajib catatan)
 #    sudo kuma-agent.sh quarantine "..."  # amankan audit log yang rusak, mulai log baru
+#    sudo kuma-agent.sh tags       # tag Kuma dari KUMA_TAGS (dipakai fleet/tag-sync.py)
 # =====================================================================
 set -uo pipefail
 export LC_ALL=C PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 027
 
-AGENT_VERSION="2.3.0"
+AGENT_VERSION="2.4.0"
 CONF="${KUMA_AGENT_CONF:-/etc/kuma-agent/kuma-agent.conf}"
 STATE_DIR="${KUMA_AGENT_STATE:-/var/lib/kuma-agent}"
 [[ -r "$CONF" ]] || { echo "Config tidak ditemukan: $CONF" >&2; exit 1; }
@@ -54,6 +55,7 @@ REDIS_USER="${REDIS_USER:-}"; REDIS_PASSWORD_FILE="${REDIS_PASSWORD_FILE:-/etc/k
 REDIS_MEM_WARN="${REDIS_MEM_WARN:-80}"; REDIS_MEM_CRIT="${REDIS_MEM_CRIT:-95}"
 SECURITY_EVENTS="${SECURITY_EVENTS:-security config_changed log_integrity}"
 DISABLED_CHECKS="${DISABLED_CHECKS:-}"
+KUMA_TAGS="${KUMA_TAGS:-}"; KUMA_TAG_JENIS="${KUMA_TAG_JENIS:-1}"
 DISABLED_PUSH="${DISABLED_PUSH:-0}"
 MONITOR_MODE="${MONITOR_MODE:-detail}"     # detail | compact
 TOKEN_RESOURCE="${TOKEN_RESOURCE:-}"; TOKEN_SERVICE="${TOKEN_SERVICE:-}"
@@ -864,6 +866,43 @@ push_disabled() { # push_disabled CHECK
 }
 
 # ---------------------------------------------------------------------
+# TAG UPTIME KUMA — `sudo kuma-agent.sh tags` mengeluarkan JSON berisi tag
+# dari KUMA_TAGS dan sidik SHA-256 token tiap monitor. Dipakai oleh
+# fleet/tag-sync.py di komputer admin. Token asli & password Kuma tidak keluar.
+# ---------------------------------------------------------------------
+cmd_tags() {
+  [[ $EUID -eq 0 ]] || { echo "tags harus dijalankan sebagai root (sudo)" >&2; exit 1; }
+  local t name val tags='[]'
+  for t in $KUMA_TAGS; do
+    name="${t%%:*}"; val=""; [[ "$t" == *:* ]] && val="${t#*:}"
+    if [[ ! "$name" =~ ^[A-Za-z0-9_.-]{1,40}$ || ! "$val" =~ ^[A-Za-z0-9_./-]{0,60}$ ]]; then
+      echo "KUMA_TAGS tidak valid: '$t' (pakai huruf, angka, - _ . ; format nama atau nama:nilai)" >&2; exit 1
+    fi
+    tags=$(jq -c --arg n "$name" --arg v "$val" '. + [{name:$n, value:$v}]' <<<"$tags")
+  done
+  declare -A J=([cpu]=resource [ram]=resource [swap]=resource [disk]=resource [load]=resource
+                [time]=security [security]=security [pm2]=service [php]=service [nginx]=service
+                [mysql]=service [redis]=service [resource]=resource [service]=service)
+  local mons='[]' e c var tok pair app
+  for e in cpu:TOKEN_CPU ram:TOKEN_RAM swap:TOKEN_SWAP disk:TOKEN_DISK load:TOKEN_LOAD time:TOKEN_TIME \
+           pm2:TOKEN_PM2 php:TOKEN_PHP nginx:TOKEN_NGINX mysql:TOKEN_MYSQL redis:TOKEN_REDIS \
+           security:TOKEN_SECURITY resource:TOKEN_RESOURCE service:TOKEN_SERVICE; do
+    c="${e%%:*}"; var="${e#*:}"; tok="${!var:-}"
+    [[ -z "$tok" ]] && continue
+    mons=$(jq -c --arg c "$c" --arg j "${J[$c]}" --arg h "$(printf '%s' "$tok" | sha256sum | cut -d' ' -f1)" \
+           '. + [{check:$c, jenis:$j, token_sha256:$h}]' <<<"$mons")
+  done
+  for pair in $PM2_APP_TOKENS; do
+    app="${pair%%:*}"; tok="${pair#*:}"; [[ -z "$tok" || "$tok" == "$pair" ]] && continue
+    mons=$(jq -c --arg c "pm2:$app" --arg h "$(printf '%s' "$tok" | sha256sum | cut -d' ' -f1)" \
+           '. + [{check:$c, jenis:"service", token_sha256:$h}]' <<<"$mons")
+  done
+  jq -n --arg host "$HOST" --arg ver "$AGENT_VERSION" --arg ts "$(now_iso)" --argjson tj "${KUMA_TAG_JENIS:-1}" \
+        --argjson tags "$tags" --argjson mons "$mons" \
+     '{host:$host, agent:$ver, generated:$ts, tag_jenis:($tj==1), tags:$tags, monitors:$mons}'
+}
+
+# ---------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------
 command -v jq >/dev/null || { echo "jq wajib terinstall" >&2; exit 1; }
@@ -873,6 +912,7 @@ case "${1:-}" in
   security)      cmd_security; exit $? ;;
   ack)           shift; cmd_ack "$*"; exit $? ;;
   quarantine)    shift; cmd_quarantine "$*"; exit $? ;;
+  tags)          cmd_tags; exit $? ;;
   -V|--version)  echo "kuma-agent $AGENT_VERSION"; exit 0 ;;
 esac
 

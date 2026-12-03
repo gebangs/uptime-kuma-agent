@@ -1,8 +1,9 @@
-# Panduan Penggunaan Kuma Agent 2.2
+# Panduan Penggunaan Kuma Agent 2.4
 
 Panduan langkah demi langkah dari pemasangan sampai audit. Untuk detail teknis dan pemetaan kontrol ISO/IEC 27001:2022, lihat `README.md`.
 
 Daftar isi:
+0. Pengaturan umum Uptime Kuma (sekali saja)
 1. Persiapan di Uptime Kuma
 2. Instalasi di VM
 3. Mengisi konfigurasi
@@ -17,9 +18,204 @@ Daftar isi:
 
 ---
 
+## 0. Pengaturan umum Uptime Kuma (sekali saja)
+
+Lakukan ini sekali di server Kuma, sebelum membuat monitor. Menu **Settings** ada di ikon profil, pojok kanan atas. Nama menu bisa sedikit berbeda antara Kuma 1.x dan 2.x.
+
+| # | Menu | Atur | Alasan |
+|---|---|---|---|
+| 0.1 | Settings → General | Zona waktu dan Base URL | Jam di notifikasi sama dengan jam di audit log agent |
+| 0.2 | Settings → Security | Password kuat + 2FA | Akses admin dilindungi (A.5.17, A.8.5) |
+| 0.3 | Settings → Monitor History | Simpan riwayat 400 hari | Riwayat uptime tersedia untuk audit tahunan |
+| 0.4 | Settings → Notifications | Telegram/Email, default aktif | Semua monitor otomatis mengirim alert |
+| 0.5 | Settings → Tags | Tag `env`, `role`, `jenis` | Filter monitor dengan cepat |
+| 0.6 | Settings → Reverse Proxy | Trust proxy | IP dan HTTPS terbaca benar di belakang Nginx |
+| 0.7 | Dashboard → Group | Satu group per VM | Dashboard ringkas |
+| 0.8 | Status Pages | Halaman untuk tim | Tim bisa melihat status tanpa akun admin |
+| 0.9 | Maintenance | Jadwal maintenance | Tidak ada alarm palsu saat maintenance |
+| 0.10 | Backup | Folder data Kuma | Riwayat dan konfigurasi tidak hilang (A.8.13) |
+
+### 0.1 General
+
+- **Display Timezone**: `Asia/Jakarta`
+- **Server Timezone**: `Asia/Jakarta`
+- **Primary Base URL**: `https://kuma.domain.com`. Tanpa ini, link di notifikasi tidak bisa diklik.
+- **Search Engine Visibility**: *Discourage search engines from indexing site*
+- **Entry Page**: *Dashboard* (atau status page, kalau layar dipakai untuk TV monitoring)
+
+### 0.2 Security
+
+1. **Change Password**: minimal 14 karakter, simpan di password manager tim.
+2. **Two Factor Authentication** → **Setup 2FA**. Scan QR dengan aplikasi authenticator, lalu simpan kode cadangannya.
+3. Biarkan **Disable Auth** tetap mati. Jangan pernah mematikan login.
+
+Kuma hanya memiliki **satu akun admin**. Jangan bagikan akun ini ke banyak orang. Tim lain cukup melihat lewat Status Page (0.8), dan alert diterima lewat notifikasi (0.4).
+
+Kalau Kuma diakses dari internet, batasi akses ke halaman admin, misalnya hanya dari VPN atau IP kantor, di reverse proxy. Jalur `/api/push/` tetap harus bisa diakses semua VM.
+
+### 0.3 Monitor History
+
+- **Keep monitor history data for**: `400` hari, sama dengan retensi audit log agent. Bawaan Kuma hanya 180 hari.
+- Database Kuma akan tumbuh. Kira-kira 12 monitor × 1 heartbeat/menit × 400 hari ≈ 7 juta baris per VM. Untuk lebih dari 20 VM, siapkan disk yang cukup, atau gunakan mode ringkas (bagian 11.1).
+- Riwayat ini adalah **cadangan bukti**. Bukti utama tetap audit log di VM (`report`, `verify`).
+
+### 0.4 Notifications
+
+1. **Setup Notification** → pilih **Telegram** (atau Email SMTP, Slack, Teams, dll).
+2. Telegram: isi **Bot Token** (dari @BotFather) dan **Chat ID** grup tim ops.
+3. Centang **Default enabled**, supaya otomatis aktif di setiap monitor baru.
+4. Centang **Apply on all existing monitors**, kalau monitor sudah terlanjur dibuat.
+5. Klik **Test**, pastikan pesan masuk, lalu **Save**.
+
+Saran:
+
+- Buat **dua kanal**, misalnya Telegram dan Email. Kalau satu bermasalah, alert tetap sampai.
+- Untuk monitor **Security**, tambahkan kanal ke tim keamanan/ISMS. Buka monitornya → **Edit** → **Notifications**, lalu centang kanal tersebut.
+- Di monitor penting, isi **Resend Notification if Down X times consecutively** = `10`. Alert diulang tiap ±10 menit selama masalah belum selesai.
+
+### 0.5 Tags
+
+Buat tag berikut sekali di **Settings → Tags**, lalu pakai di setiap monitor:
+
+| Tag | Nilai | Warna |
+|---|---|---|
+| `env` | `prod`, `stg`, `dev` | Merah untuk prod, kuning untuk stg |
+| `role` | `web`, `db`, `cache`, `worker` | Abu-abu |
+| `jenis` | `resource`, `service`, `security` | Biru, ungu, oranye |
+
+Di halaman Dashboard, klik ikon filter di atas daftar monitor, lalu pilih tag. Contohnya `jenis: security` untuk melihat semua monitor keamanan dari seluruh VM sekaligus.
+
+### 0.5a Cara termudah: tulis tag di config VM
+
+Daripada memasang tag lewat dashboard, tulis tag di config masing-masing VM, lalu pasang ke Kuma dengan satu perintah dari komputer admin.
+
+**1. Di VM**, tambahkan di `/etc/kuma-agent/kuma-agent.conf`:
+
+```bash
+KUMA_TAGS="env:stg role:db"      # format nama:nilai, atau nama saja ("stg db")
+KUMA_TAG_JENIS=1                 # otomatis tambah jenis:resource / service / security
+```
+
+Cek hasilnya:
+
+```bash
+sudo kuma-agent.sh tags
+```
+
+**2. Di komputer admin** (perlu Python 3 dan akses SSH ke VM):
+
+```bash
+cd kuma-agent/fleet
+pip install -r requirements.txt
+export KUMA_PASSWORD='password-admin-kuma'
+
+# satu VM
+python3 tag-sync.py --url https://kuma.domain.com --ssh admin@10.0.2.15 --plan   # lihat rencana
+python3 tag-sync.py --url https://kuma.domain.com --ssh admin@10.0.2.15          # terapkan
+
+# semua VM di hosts.csv
+python3 tag-sync.py --url https://kuma.domain.com --hosts hosts.csv
+```
+
+Kalau akun Kuma memakai 2FA, tambahkan `--otp 123456`.
+
+**Kalau komputer admin tidak bisa SSH ke VM**, ambil datanya dulu di VM:
+
+```bash
+sudo kuma-agent.sh tags > stg-digit-db.json
+```
+
+Salin file JSON itu ke komputer admin, lalu jalankan:
+
+```bash
+python3 tag-sync.py --url https://kuma.domain.com --json stg-digit-db.json
+```
+
+Contoh hasil:
+
+```
+== stg-digit-db  (env:stg role:db)
+  buat tag 'role'
+  + stg-digit-db · CPU (%): env:stg
+  + stg-digit-db · CPU (%): role:db
+  + stg-digit-db · CPU (%): jenis:resource
+  - stg-digit-db · CPU (%): env:prod
+  ...
+  + stg-digit-db: env:stg
+Selesai: 11 tag dipasang, 1 tag lama dihapus, 2 tag baru dibuat, 0 monitor tidak cocok
+```
+
+**Cara kerjanya:**
+
+- Monitor dikenali dari **token push**, jadi berlaku untuk monitor yang dibuat manual maupun otomatis, apa pun namanya. Yang dikirim dari VM hanya sidik SHA-256 token, bukan token aslinya.
+- Tag di `KUMA_TAGS` dipasang ke semua monitor VM itu **dan** ke group VM-nya.
+- Kalau nilai diubah, misalnya `env:stg` jadi `env:prod`, tag lama otomatis dihapus.
+- Tag lain yang kamu pasang manual di dashboard tidak disentuh.
+- Aman dijalankan berulang. Kalau tidak ada perubahan, tidak ada yang diubah di Kuma.
+- **Password admin Kuma tidak pernah disimpan di VM.** Password hanya dipakai di komputer admin saat perintah dijalankan. Ini penting untuk ISO 27001 (A.5.17, A.8.2): satu VM yang dibobol tidak membuat Kuma ikut jatuh.
+
+Jalankan `tag-sync.py` lagi setiap kali `KUMA_TAGS` diubah atau ada VM baru. Mengubah `KUMA_TAGS` juga tercatat sebagai perubahan config, sehingga monitor Security akan merah sampai di-`ack`.
+
+Pesan `monitor untuk check 'xxx' tidak ditemukan di Kuma (token tidak cocok)` berarti token di config VM berbeda dengan Push URL di Kuma. Periksa token monitor itu.
+
+### 0.6 Reverse Proxy
+
+Kalau Kuma berada di belakang Nginx atau Cloudflare (dan memang seharusnya begitu, karena agent mewajibkan HTTPS):
+
+- **Trust Proxy**: `Yes`.
+- Pastikan reverse proxy meneruskan header WebSocket (`Upgrade`, `Connection`). Kalau tidak, dashboard tidak akan update secara live.
+
+### 0.7 Group per VM
+
+1. **Add New Monitor** → Monitor Type **Group** → Friendly Name `stg-digit-db` (samakan dengan hostname VM).
+2. Saat membuat monitor push (bagian 1), pilih group ini di **Monitor Group**.
+3. Di dashboard, group bisa dilipat. Satu baris mewakili satu VM, dan group otomatis merah kalau salah satu monitornya DOWN.
+
+Untuk banyak VM, buat juga group induk per lingkungan, misalnya `Production` dan `Staging`, lalu masukkan group VM ke dalamnya.
+
+### 0.8 Status Page untuk tim
+
+1. Menu **Status Pages** → **New Status Page** → nama `Server Status`, slug `server`.
+2. **Add Group**, lalu buat dua section:
+   - **Resource**: CPU, RAM, Swap, Disk, Load
+   - **Service and security**: Time, PM2, PHP, Nginx, MySQL, Redis, Security
+3. Tambahkan monitor ke setiap section, lalu **Save**.
+4. Opsional: **Show Tags**, **Footer Text** (misalnya kontak tim ops), dan **Custom Domain**.
+5. Saat ada gangguan, klik **Create Incident** untuk menulis pengumuman di halaman ini.
+
+Status Page bisa dibuka tanpa login. Jangan tampilkan informasi sensitif. Pertimbangkan juga untuk membatasi aksesnya ke jaringan internal lewat reverse proxy.
+
+### 0.9 Maintenance
+
+Untuk patching, upgrade, atau restart terencana:
+
+1. Menu **Maintenance** → **Schedule Maintenance**.
+2. Isi judul, misalnya `Patching bulanan stg-digit-db`, dan pilih **Affected Monitors** (bisa langsung pilih group VM).
+3. Pilih strategi:
+   - **Single Maintenance Window** untuk sekali jalan,
+   - **Recurring - Day of Week** untuk jadwal rutin, misalnya setiap Minggu 01:00–03:00.
+4. Pastikan **Timezone** = `Asia/Jakarta`.
+
+Selama maintenance, monitor berwarna biru dan tidak ada notifikasi DOWN. Agent di VM tetap berjalan dan mencatat ke audit log seperti biasa.
+
+### 0.10 Backup Kuma
+
+Menu Backup bawaan Kuma sudah tidak disarankan. Backup folder datanya secara langsung:
+
+```bash
+# Kuma di Docker (volume /app/data)
+docker stop uptime-kuma
+tar czf kuma-backup-$(date +%F).tar.gz -C /var/lib/docker/volumes/uptime-kuma/_data .
+docker start uptime-kuma
+```
+
+Lokasi volume bisa berbeda. Cek dengan `docker inspect uptime-kuma`. Jadwalkan backup mingguan, simpan di luar server Kuma, dan uji restore minimal sekali setahun.
+
+---
+
 ## 1. Persiapan di Uptime Kuma
 
-Buat **10 monitor** per VM. Gunakan nama dan pengaturan seperti tabel di bawah ini. Ganti `vm-prod-01` dengan hostname VM, karena pesan dari agent diawali `[hostname]`.
+Buat **10 monitor** per VM, ditambah **MySQL** dan **Redis** kalau server itu menjalankannya (maksimal 12). Gunakan nama dan pengaturan seperti tabel di bawah ini. Ganti `vm-prod-01` dengan hostname VM, karena pesan dari agent diawali `[hostname]`.
 
 | Nama monitor | Tag `jenis` | Heartbeat | Retries |
 |---|---|---|---|
@@ -32,6 +228,8 @@ Buat **10 monitor** per VM. Gunakan nama dan pengaturan seperti tabel di bawah i
 | `vm-prod-01 · PM2 (app online)` | service | 90 | 1 |
 | `vm-prod-01 · PHP (ms)` | service | 90 | 1 |
 | `vm-prod-01 · Nginx (ms)` | service | 90 | 1 |
+| `vm-prod-01 · MySQL (ms)` *(bila ada)* | service | 90 | 1 |
+| `vm-prod-01 · Redis (ms)` *(bila ada)* | service | 90 | 1 |
 | `vm-prod-01 · Security` | security | 90 | 1 |
 
 Langkah untuk setiap monitor:
@@ -48,12 +246,12 @@ Langkah untuk setiap monitor:
    `https://kuma.domain.com/api/push/`**`aB3kQ9xZ1p`**`?status=up&msg=OK&ping=`
 9. Klik **Save**.
 
-Catat 10 token tersebut. Token akan diisi di langkah 3.
+Catat semua token tersebut. Token akan diisi di langkah 3.
 
 Pengaturan tambahan yang disarankan:
 
-- **Status Page**: buat dua section, "Resource" (CPU, RAM, Swap, Disk, Load) dan "Service and security" (Time, PM2, PHP, Nginx, Security).
-- **Settings → Security**: aktifkan 2FA untuk akun admin Kuma.
+- **Status Page**: lihat bagian 0.8.
+- **Settings → Security**: lihat bagian 0.2.
 
 ## 2. Instalasi di VM
 
@@ -71,6 +269,77 @@ Installer akan:
 - membuat config `/etc/kuma-agent/kuma-agent.conf` dengan mode 0600,
 - membuat folder audit log `/var/log/kuma-agent` dengan retensi 400 hari,
 - mengaktifkan NTP dan timer systemd yang berjalan tiap 60 detik.
+
+### 2.1 Instalasi manual (tanpa install.sh)
+
+Pakai cara ini kalau `install.sh` tidak bisa dijalankan, misalnya karena server tidak punya akses internet untuk `apt`, atau ada kebijakan pemasangan manual. Hasilnya sama persis dengan installer.
+
+**Lokasi file:**
+
+| File dari paket | Dipasang ke | Mode | Fungsi |
+|---|---|---|---|
+| `kuma-agent.sh` | `/usr/local/bin/kuma-agent.sh` | 0755 | Program agent |
+| `kuma-agent.conf` | `/etc/kuma-agent/kuma-agent.conf` | 0600, root | Config + token (rahasia) |
+| `kuma-agent.service` | `/etc/systemd/system/kuma-agent.service` | 0644 | Service systemd |
+| `kuma-agent.timer` | `/etc/systemd/system/kuma-agent.timer` | 0644 | Jadwal tiap menit |
+| `kuma-agent.logrotate` | `/etc/logrotate.d/kuma-agent` | 0644 | Retensi audit log 400 hari |
+| `README.md`, `PANDUAN.md` | `/usr/local/share/doc/kuma-agent/` | 0644 | Dokumentasi |
+
+Folder yang dibuat agent:
+
+| Folder | Mode | Isi |
+|---|---|---|
+| `/var/lib/kuma-agent` | 0750, root | State agent (status terakhir, hash log, antrean review) |
+| `/var/log/kuma-agent` | 0750, root:adm | Audit log (bukti ISO) |
+| `/etc/kuma-agent` | 0750, root | Config, plus `mysql.cnf` dan `redis.pass` bila dipakai |
+
+**Langkah (jalankan sebagai root dari folder hasil ekstrak `kuma-agent/`):**
+
+```bash
+# 1. Dependency
+apt install -y curl jq perl logrotate          # RHEL/Rocky: dnf install -y curl jq perl logrotate
+
+# 2. Program
+install -m 0755 kuma-agent.sh /usr/local/bin/kuma-agent.sh
+
+# 3. Config (jangan timpa kalau sudah ada)
+install -d -m 0750 /etc/kuma-agent /var/lib/kuma-agent
+[ -f /etc/kuma-agent/kuma-agent.conf ] || install -m 0600 kuma-agent.conf /etc/kuma-agent/kuma-agent.conf
+chown root:root /etc/kuma-agent/kuma-agent.conf && chmod 0600 /etc/kuma-agent/kuma-agent.conf
+
+# 4. Audit log + retensi
+install -d -m 0750 -o root -g adm /var/log/kuma-agent      # bila grup adm tidak ada: -g root
+install -m 0644 kuma-agent.logrotate /etc/logrotate.d/kuma-agent   # bila grup adm tidak ada: ganti "root adm" jadi "root root" di file ini
+
+# 5. Dokumentasi
+install -d /usr/local/share/doc/kuma-agent
+install -m 0644 README.md PANDUAN.md /usr/local/share/doc/kuma-agent/
+
+# 6. Sinkronisasi waktu
+timedatectl set-ntp true
+
+# 7. Systemd
+install -m 0644 kuma-agent.service kuma-agent.timer /etc/systemd/system/
+systemctl daemon-reload
+```
+
+Lalu isi config (bagian 3) **sebelum** menyalakan timer:
+
+```bash
+nano /etc/kuma-agent/kuma-agent.conf
+DRY_RUN=1 kuma-agent.sh                    # cek hasil dulu
+systemctl enable --now kuma-agent.timer    # baru nyalakan
+systemctl list-timers kuma-agent.timer     # NEXT harus di detik :00
+```
+
+**Upgrade manual** cukup dengan mengganti program dan file systemd. Config dan audit log jangan disentuh:
+
+```bash
+install -m 0755 kuma-agent.sh /usr/local/bin/kuma-agent.sh
+install -m 0644 kuma-agent.service kuma-agent.timer /etc/systemd/system/
+systemctl daemon-reload && systemctl restart kuma-agent.timer
+kuma-agent.sh --version
+```
 
 ## 3. Mengisi konfigurasi
 
@@ -92,6 +361,8 @@ TOKEN_TIME="Rt5Gb7Nm1k"
 TOKEN_PM2="Qw5Er7Ty9u"
 TOKEN_PHP="Io1Pa3Sd5f"
 TOKEN_NGINX="Gh7Jk9Lz2x"
+TOKEN_MYSQL="Mq4Ws6Ed8r"         # kosongkan bila server tanpa MySQL/MariaDB
+TOKEN_REDIS="Rd2Fg4Hj6k"         # kosongkan bila server tanpa Redis
 TOKEN_SECURITY="Zx3Cv5Bn7m"
 ```
 
@@ -111,12 +382,124 @@ PHP_HEALTH_EXPECT="ok"
 NGINX_URL="http://127.0.0.1/"
 ```
 
-### Server yang tidak memakai Nginx, PHP, PM2, dll
+### MySQL / MariaDB
+
+Agent memeriksa MySQL dengan **user khusus monitoring** yang hak aksesnya sekecil mungkin. Jangan pakai user `root` atau user aplikasi (prinsip least privilege, A.8.2).
+
+**1. Buat user monitoring.** Masuk ke MySQL sebagai admin (`sudo mysql`), lalu jalankan:
+
+```sql
+CREATE USER 'kuma_monitor'@'localhost' IDENTIFIED BY 'GantiDenganPasswordKuat!' WITH MAX_USER_CONNECTIONS 3;
+GRANT PROCESS, REPLICATION CLIENT ON *.* TO 'kuma_monitor'@'localhost';
+-- Khusus MariaDB 10.5 ke atas, tambahkan juga (untuk membaca status replikasi):
+-- GRANT SLAVE MONITOR ON *.* TO 'kuma_monitor'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+User ini hanya bisa membaca status server. Ia tidak bisa membaca atau mengubah isi database.
+
+**2. Simpan kredensial di file terpisah** (bukan di `kuma-agent.conf`):
+
+```bash
+sudo tee /etc/kuma-agent/mysql.cnf >/dev/null <<'EOF'
+[client]
+user=kuma_monitor
+password="GantiDenganPasswordKuat!"
+socket=/run/mysqld/mysqld.sock
+EOF
+sudo chown root:root /etc/kuma-agent/mysql.cnf
+sudo chmod 600 /etc/kuma-agent/mysql.cnf
+```
+
+Kalau MySQL berjalan di Docker atau di server lain, ganti baris `socket=` dengan `host=127.0.0.1` (atau IP server DB) dan `port=3306`. Lalu isi `MYSQL_UNIT="none"` di config, supaya agent tidak mencari service systemd.
+
+**3. Pastikan client `mysql` terpasang dan koneksinya berhasil:**
+
+```bash
+which mysql || sudo apt install -y default-mysql-client      # atau mariadb-client
+sudo mysql --defaults-extra-file=/etc/kuma-agent/mysql.cnf -e "SELECT CURRENT_USER();"
+```
+
+**Yang diperiksa dan artinya:**
+
+| Kondisi | Status di Kuma |
+|---|---|
+| Service `mysql`/`mariadb` mati, atau tidak bisa konek/query | 🔴 DOWN |
+| Koneksi terpakai ≥ `MYSQL_CONN_CRIT` (95%) dari `max_connections` | 🔴 DOWN |
+| Koneksi terpakai ≥ `MYSQL_CONN_WARN` (80%) | ⚠️ (tetap UP) |
+| ≥ `MYSQL_ABORTED_WARN` (10) koneksi gagal/ditolak dalam 1 menit, indikasi salah password massal atau brute force | ⚠️ |
+| Server ini replica: replikasi berhenti, atau lag ≥ 300 detik | 🔴 DOWN |
+| Server ini replica: lag ≥ 60 detik | ⚠️ |
+| Slow query bertambah | Info di pesan (`+3 slow query`) |
+
+Grafik di Kuma menampilkan waktu query (ms). Contoh pesan:
+
+```
+✅ MySQL mysql active, koneksi 23/151, running 2, +1 slow query, query 4ms, up 12d, 8.0.36
+```
+
+### Redis
+
+**1. Kalau Redis memakai password**, simpan password-nya di file terpisah:
+
+```bash
+echo 'PasswordRedisKamu' | sudo tee /etc/kuma-agent/redis.pass >/dev/null
+sudo chown root:root /etc/kuma-agent/redis.pass
+sudo chmod 600 /etc/kuma-agent/redis.pass
+```
+
+Kalau Redis tanpa password, lewati langkah ini.
+
+Pilihan yang lebih aman untuk Redis 6 ke atas adalah user ACL khusus monitoring yang hanya boleh `PING` dan `INFO`:
+
+```bash
+redis-cli ACL SETUSER kuma_monitor on '>PasswordMonitor' -@all +ping +info
+redis-cli CONFIG REWRITE        # atau ACL SAVE bila memakai file ACL, supaya tetap ada setelah restart
+```
+
+Lalu isi `REDIS_USER="kuma_monitor"` di config, dan isi `redis.pass` dengan `PasswordMonitor`.
+
+**2. Sesuaikan config bila perlu:**
+
+```bash
+REDIS_HOST="127.0.0.1"
+REDIS_PORT=6379
+REDIS_TLS=0                 # 1 bila Redis memakai TLS
+REDIS_UNIT=""               # kosong = auto-detect; "none" bila Redis di Docker/server lain
+```
+
+**3. Pastikan `redis-cli` terpasang dan koneksinya berhasil:**
+
+```bash
+which redis-cli || sudo apt install -y redis-tools
+sudo sh -c 'REDISCLI_AUTH="$(cat /etc/kuma-agent/redis.pass 2>/dev/null)" redis-cli -h 127.0.0.1 -p 6379 --no-auth-warning PING'   # harus: PONG
+```
+
+**Yang diperiksa dan artinya:**
+
+| Kondisi | Status di Kuma |
+|---|---|
+| Service Redis mati, atau `PING` gagal | 🔴 DOWN |
+| Memori ≥ `REDIS_MEM_CRIT` (95%) dari `maxmemory` (atau dari RAM server bila `maxmemory` tidak diset) | 🔴 DOWN |
+| Memori ≥ `REDIS_MEM_WARN` (80%) | ⚠️ |
+| Penyimpanan ke disk (RDB/AOF) gagal, berisiko kehilangan data | 🔴 DOWN |
+| Server ini replica dan koneksi ke master putus | 🔴 DOWN |
+| Ada key yang dibuang karena memori penuh (eviction), atau koneksi ditolak | ⚠️ |
+
+Grafik di Kuma menampilkan waktu `PING` (ms). Contoh pesan:
+
+```
+✅ Redis redis-server active, mem 182.4M (2.3%), 14 client, ping 1ms, v7.0.15
+```
+
+> File `mysql.cnf` dan `redis.pass` berisi password. Kalau izinnya bukan `600` milik root, monitor **Security** akan merah sampai izinnya diperbaiki.
+
+### Server yang tidak memakai Nginx, PHP, PM2, MySQL, Redis, dll
 
 Jangan hapus monitornya di Kuma. Nonaktifkan check-nya di config:
 
 ```bash
-DISABLED_CHECKS="nginx"            # bisa lebih dari satu: "nginx php pm2"
+DISABLED_CHECKS="nginx"            # bisa lebih dari satu: "nginx php pm2 mysql redis"
 DISABLED_PUSH=0
 ```
 
@@ -161,7 +544,11 @@ up   info     ping=63     [vm-prod-01] ✅ RAM 63.1% (4.9G/7.8G, free 2.9G)
 ...
 up   info     ping=4      [vm-prod-01] ✅ waktu tersinkron NTP, offset 4ms, sumber 0.id.pool.ntp.org, zona WIB +07:00
 up   info     ping=2      [vm-prod-01] ✅ PM2 2/2 online, mem 386MB
+up   info     ping=4      [vm-prod-01] ✅ MySQL mysql active, koneksi 23/151, running 2, query 4ms, up 12d, 8.0.36
+up   info     ping=1      [vm-prod-01] ✅ Redis redis-server active, mem 182.4M (2.3%), 14 client, ping 1ms, v7.0.15
 ```
+
+Check yang token-nya kosong akan ditandai `skip`. Itu normal untuk layanan yang tidak ada di server tersebut.
 
 Kalau ada baris `down`, baca pesannya lalu perbaiki config.
 
@@ -194,6 +581,13 @@ Di hari biasa tidak ada yang perlu dikerjakan. Agent berjalan sendiri tiap menit
 | 🔴 PM2 | `pm2 logs <app> --lines 100` untuk melihat penyebab, lalu `pm2 restart <app>`. |
 | 🔴 PHP | `systemctl status php8.3-fpm`, cek `/var/log/php8.3-fpm.log`. |
 | 🔴 Nginx | `nginx -t` untuk melihat baris config yang salah, `systemctl status nginx`. |
+| 🔴 MySQL tidak bisa konek | `systemctl status mysql`, cek `/var/log/mysql/error.log`, dan pastikan disk tidak penuh. |
+| 🔴/⚠️ MySQL koneksi tinggi | `SHOW PROCESSLIST;` untuk melihat siapa yang memakai koneksi. Cek connection pool aplikasi, atau naikkan `max_connections`. |
+| ⚠️ MySQL koneksi gagal/ditolak | Cek log aplikasi (password salah setelah deploy?) dan log MySQL untuk IP asing. Bisa jadi percobaan brute force, laporkan ke tim keamanan. |
+| 🔴 MySQL replikasi | `SHOW REPLICA STATUS\G` (atau `SHOW SLAVE STATUS\G`), baca `Last_IO_Error` / `Last_SQL_Error`. |
+| 🔴 Redis PING gagal | `systemctl status redis-server`, `redis-cli PING`, cek `/var/log/redis/redis-server.log`. |
+| 🔴/⚠️ Redis memori / eviction | `redis-cli INFO memory`. Cek key besar dengan `redis-cli --bigkeys`, atur TTL, atau naikkan `maxmemory`. |
+| 🔴 Redis RDB/AOF gagal | Biasanya disk penuh atau izin folder data. Cek `df -h` dan log Redis. |
 | 🔴 Security | Ikuti langkah 6. |
 | Monitor Nginx/PHP/PM2 merah di server yang memang tidak memakainya | Isi `DISABLED_CHECKS` (bagian 3), lalu Pause monitornya di Kuma. |
 | Semua monitor VM DOWN bersamaan | VM mati, hang, atau jaringannya putus. Cek dari console provider. |
@@ -311,6 +705,15 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `KUMA_URL harus HTTPS` | Ganti URL ke `https://`. Pakai `ALLOW_INSECURE_HTTP=1` hanya untuk jaringan internal tertutup, dan catat sebagai risiko. |
 | PM2 `tidak merespon` | `PM2_USER` atau `PM2_BIN` salah. Cek dengan `sudo -u deploy -i which pm2`. |
 | PHP `health HTTP 404` | File `health.php` belum ada atau URL-nya salah. |
+| MySQL `Access denied for user` | Password atau host di `mysql.cnf` salah, atau user dibuat untuk host lain (`'kuma_monitor'@'%'` vs `@'localhost'`). Tes dengan perintah di bagian 3. |
+| MySQL `client mysql/mariadb tidak terinstall` | `sudo apt install default-mysql-client` (atau `mariadb-client`). |
+| MySQL `service ... tidak ditemukan` padahal MySQL ada di Docker | Isi `MYSQL_UNIT="none"` dan `host=`/`port=` di `mysql.cnf`. |
+| MySQL replikasi `lag tidak diketahui` | `Seconds_Behind_Source` bernilai NULL, biasanya karena replikasi tersendat. Cek `SHOW REPLICA STATUS\G`. |
+| Server replica, tapi info replikasi tidak muncul di pesan | User monitoring belum punya hak baca replikasi. Tambahkan `REPLICATION CLIENT` (MariaDB 10.5+: `SLAVE MONITOR`). |
+| Redis `NOAUTH Authentication required` | Redis memakai password, tapi `redis.pass` belum dibuat atau isinya salah. |
+| Redis `WRONGPASS` / `NOPERM` | Password atau user ACL salah, atau user ACL belum diberi izin `+ping +info`. |
+| Redis `redis-cli tidak terinstall` | `sudo apt install redis-tools`. |
+| Security merah: `izin mysql.cnf/redis.pass tidak aman` | `sudo chown root:root <file> && sudo chmod 600 <file>`. |
 | Time selalu DOWN | NTP tidak aktif: `sudo timedatectl set-ntp true`, lalu pasang chrony (`apt install chrony`). |
 | Security DOWN setelah upgrade agent | Normal, config atau versi berubah. Jalankan `security`, lalu `ack` dengan catatan upgrade. |
 | Monitor berkedip DOWN/UP, pesan "No heartbeat in the time window" | Heartbeat Interval di Kuma terlalu ketat. Ubah ke 90 dengan Retries minimal 1. Pastikan timer memakai `OnCalendar` (`systemctl cat kuma-agent.timer`). |
@@ -326,6 +729,7 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `sudo kuma-agent.sh ack "catatan"` | Tandai event sudah ditinjau (tercatat di audit log) |
 | `sudo kuma-agent.sh verify` | Cek integritas seluruh audit log |
 | `sudo kuma-agent.sh quarantine "catatan"` | Amankan audit log yang rusak, mulai log baru |
+| `sudo kuma-agent.sh tags` | Tampilkan tag dari `KUMA_TAGS` (dipakai `fleet/tag-sync.py`) |
 | `sudo kuma-agent.sh report [hari] [csv]` | Laporan ketersediaan, kapasitas, insiden, dan keamanan |
 | `kuma-agent.sh --version` | Versi agent |
 | `systemctl list-timers kuma-agent.timer` | Cek jadwal run berikutnya |
@@ -334,7 +738,9 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `python3 fleet/provision.py …` | Buat group, monitor, tag, dan status page untuk banyak VM |
 | `fleet/deploy.sh hosts.csv tokens/ --ticket …` | Pasang atau update agent ke banyak VM lewat SSH |
 
-Nama check: `cpu ram swap disk load time pm2 php nginx security`
+Nama check: `cpu ram swap disk load time pm2 php nginx mysql redis security`
+
+Contoh cek satu layanan: `sudo DRY_RUN=1 kuma-agent.sh mysql redis`
 
 ---
 
