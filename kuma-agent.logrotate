@@ -1,0 +1,13 @@
+# Retensi audit log kuma-agent (ISO/IEC 27001 A.8.15 / A.5.33)
+# rotate 400 = ±13 bulan log harian. Sesuaikan dengan kebijakan retensi organisasi.
+# JANGAN pakai copytruncate: rantai hash tetap utuh karena file lama tidak diubah.
+/var/log/kuma-agent/audit.log {
+    daily
+    rotate 400
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root adm
+    su root adm
+}

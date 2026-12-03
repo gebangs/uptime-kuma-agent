@@ -1,0 +1,22 @@
+[Unit]
+Description=Kuma Agent - monitoring VM ke Uptime Kuma (ISO/IEC 27001 A.8.16)
+Documentation=file:///usr/local/share/doc/kuma-agent/README.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kuma-agent.sh
+TimeoutStartSec=50
+Nice=10
+UMask=0027
+# Hardening (A.8.9 / A.8.2): batasi apa yang bisa diubah agent
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/kuma-agent /var/log/kuma-agent
