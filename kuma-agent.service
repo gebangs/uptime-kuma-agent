@@ -7,8 +7,16 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/kuma-agent.sh
-TimeoutStartSec=50
+# Run harus selesai sebelum menit berikutnya. Agent sendiri membatasi tiap check
+# (CHECK_TIMEOUT); ini batas terakhir bila agent macet total.
+TimeoutStartSec=55
+SyslogIdentifier=kuma-agent
 Nice=10
+# Batas resource: agent tidak boleh mengganggu aplikasi di server ini
+CPUQuota=25%
+MemoryMax=256M
+TasksMax=128
+IOSchedulingClass=idle
 UMask=0027
 # Hardening (A.8.9 / A.8.2): batasi apa yang bisa diubah agent
 NoNewPrivileges=yes
@@ -19,4 +27,4 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictRealtime=yes
 LockPersonality=yes
-ReadWritePaths=/var/lib/kuma-agent /var/log/kuma-agent
+ReadWritePaths=-/var/lib/kuma-agent -/var/log/kuma-agent -/run/kuma-agent

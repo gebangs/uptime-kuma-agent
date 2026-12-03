@@ -1,6 +1,6 @@
 # Kuma Agent — Monitoring VM ke Uptime Kuma
 
-Versi 2.2.0 — disesuaikan dengan kontrol teknis **ISO/IEC 27001:2022 Annex A** (lihat bagian 6). Panduan langkah demi langkah ada di **PANDUAN.md**. Untuk banyak VM gunakan `MONITOR_MODE="compact"` (3 monitor per VM) dan alat di folder `fleet/` (PANDUAN bagian 11).
+Versi 2.6.0 — disesuaikan dengan kontrol teknis **ISO/IEC 27001:2022 Annex A** (lihat bagian 6). Panduan langkah demi langkah ada di **PANDUAN.md**. Untuk banyak VM gunakan `MONITOR_MODE="compact"` (3 monitor per VM) dan alat di folder `fleet/` (PANDUAN bagian 11).
 
 Agent bash ringan yang jalan tiap menit tepat di detik :00 (systemd timer) dan mengirim status ke
 **Uptime Kuma** lewat **Push monitor**. Setiap komponen jadi monitor terpisah:
@@ -155,3 +155,11 @@ Contoh satu baris audit log:
 - **Akses:** pembaca log cukup anggota grup `adm`; jangan beri akses tulis.
 - **Kuma:** aktifkan 2FA akun admin Uptime Kuma dan batasi akses dashboard (A.8.5).
 - **Jadwal review:** jalankan `report` dan `verify` bulanan dan simpan hasilnya sebagai rekaman.
+
+## Keandalan (production)
+
+- Setiap check dibatasi waktu (`CHECK_TIMEOUT`, bawaan 25 detik). Check yang macet dihentikan dan monitornya dikirim DOWN dengan pesan jelas. Check yang crash juga tetap dikirim DOWN beserta pesan error-nya. Check lain tidak terganggu.
+- Kunci anti-jalan-ganda, batas waktu untuk `systemctl`/`timedatectl`, config yang sintaksnya rusak tidak dibaca sama sekali, dan kegagalan menulis audit log terdeteksi tanpa alarm manipulasi palsu.
+- Batas resource systemd: CPU 25%, memori 256 MB, I/O prioritas terendah.
+- `kuma-agent.sh check-config [--online]` memvalidasi config. `kuma-agent.sh status` menampilkan kesehatan agent.
+- Didukung di Ubuntu 18.04–24.04. Detail di `PANDUAN.md` bagian 4a.

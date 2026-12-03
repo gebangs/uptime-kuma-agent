@@ -22,15 +22,24 @@
 #    kuma-agent.sh security        # lihat event keamanan yang belum ditinjau
 #    sudo kuma-agent.sh ack "..."  # tandai sudah ditinjau (wajib catatan)
 #    sudo kuma-agent.sh quarantine "..."  # amankan audit log yang rusak, mulai log baru
+#    sudo kuma-agent.sh check-config [--online]  # validasi config (+ uji koneksi ke Kuma)
+#    sudo kuma-agent.sh status     # kesehatan agent: run terakhir, durasi, check macet
 # =====================================================================
 set -uo pipefail
 export LC_ALL=C PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 027
 
-AGENT_VERSION="2.5.0"
+AGENT_VERSION="2.8.0"
 CONF="${KUMA_AGENT_CONF:-/etc/kuma-agent/kuma-agent.conf}"
 STATE_DIR="${KUMA_AGENT_STATE:-/var/lib/kuma-agent}"
 [[ -r "$CONF" ]] || { echo "Config tidak ditemukan: $CONF" >&2; exit 1; }
+# config dengan kesalahan sintaks tidak dibaca sama sekali (lebih aman daripada dibaca setengah)
+if ! _cfg_err=$(bash -n "$CONF" 2>&1); then
+  echo "Config rusak (kesalahan sintaks), agent tidak dijalankan: $CONF" >&2
+  printf '%s\n' "$_cfg_err" >&2
+  logger -t kuma-agent -p user.crit "event=config_invalid severity=critical $CONF: ${_cfg_err//$'\n'/ }" 2>/dev/null || true
+  exit 3
+fi
 # shellcheck source=/dev/null
 . "$CONF"
 
@@ -60,6 +69,19 @@ TOKEN_RESOURCE="${TOKEN_RESOURCE:-}"; TOKEN_SERVICE="${TOKEN_SERVICE:-}"
 GROUP_RESOURCE="${GROUP_RESOURCE:-cpu ram swap disk load}"
 GROUP_SERVICE="${GROUP_SERVICE:-pm2 php nginx}"
 GROUP_SECURITY="${GROUP_SECURITY:-security time}"
+PM2_USER="${PM2_USER:-root}"; PM2_BIN="${PM2_BIN:-pm2}"; PM2_HOME_DIR="${PM2_HOME_DIR:-}"
+PM2_APPS="${PM2_APPS:-}"; PM2_IGNORE="${PM2_IGNORE:-}"; PM2_APP_TOKENS="${PM2_APP_TOKENS:-}"; TOKEN_PM2="${TOKEN_PM2:-}"
+PM2_INSTANCES="${PM2_INSTANCES:-}"; PM2_TARGETS="${PM2_TARGETS:-}"
+PM2_RESTART_WINDOW_MIN="${PM2_RESTART_WINDOW_MIN:-15}"; PM2_RESTART_WARN="${PM2_RESTART_WARN:-2}"; PM2_RESTART_CRIT="${PM2_RESTART_CRIT:-5}"
+PM2_MEM_MMR_WARN="${PM2_MEM_MMR_WARN:-85}"; PM2_MEM_WARN_MB="${PM2_MEM_WARN_MB:-0}"; PM2_MEM_CRIT_MB="${PM2_MEM_CRIT_MB:-0}"
+PM2_CPU_WARN="${PM2_CPU_WARN:-90}"; PM2_CPU_RUNS="${PM2_CPU_RUNS:-3}"
+PM2_EL_WARN_MS="${PM2_EL_WARN_MS:-100}"; PM2_EL_CRIT_MS="${PM2_EL_CRIT_MS:-1000}"
+PM2_CHECK_STARTUP="${PM2_CHECK_STARTUP:-1}"
+CHECK_TIMEOUT="${CHECK_TIMEOUT:-25}"        # batas waktu tiap check (detik); lewat -> dihentikan & DOWN
+PUSH_SPREAD_SEC="${PUSH_SPREAD_SEC:-10}"    # sebar waktu kirim antar-VM 0..N detik (tetap per host)
+CMD_TIMEOUT="${CMD_TIMEOUT:-10}"            # batas waktu systemctl / timedatectl
+RUNTIME_DIR="/run/kuma-agent"; mkdir -p "$RUNTIME_DIR" 2>/dev/null || RUNTIME_DIR="${STATE_DIR}"
+AUDIT_FAIL_FLAG="$RUNTIME_DIR/audit_write_failed"
 mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR="/tmp/kuma-agent"; mkdir -p "$STATE_DIR"
 RUN_ID="$(date +%s)-$$"
 RUN_DIR="$STATE_DIR/run.$RUN_ID"; mkdir -p "$RUN_DIR"; trap 'rm -rf "$RUN_DIR"' EXIT
@@ -74,7 +96,10 @@ now_iso() { date +%Y-%m-%dT%H:%M:%S%:z; }
 audit() { # audit '<json object>'   (tidak menulis saat DRY_RUN)
   [[ "$DRY_RUN" == 1 ]] && return 0
   local json="$1"
-  mkdir -p "$LOG_DIR" 2>/dev/null || return 0
+  if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+    now_iso > "$AUDIT_FAIL_FLAG" 2>/dev/null || true
+    return 0
+  fi
   (
     flock -w 15 9 || exit 0
     local prev line hash
@@ -84,8 +109,14 @@ audit() { # audit '<json object>'   (tidak menulis saat DRY_RUN)
            '{ts:$ts, epoch:$ep, host:$host, run_id:$run, agent:$ver} + . + {prev_hash:$prev}' <<<"$json") || exit 0
     hash=$(printf '%s' "$line" | sha256sum | cut -d' ' -f1)
     line="${line%\}},\"hash\":\"$hash\"}"
-    printf '%s\n' "$line" >> "$AUDIT_LOG"
-    printf '%s\n' "$hash" > "$STATE_DIR/audit_last_hash"
+    if printf '%s\n' "$line" 2>/dev/null >> "$AUDIT_LOG"; then
+      printf '%s\n' "$hash" > "$STATE_DIR/audit_last_hash"
+      [[ -e "$AUDIT_FAIL_FLAG" ]] && rm -f "$AUDIT_FAIL_FLAG"
+    else
+      # disk penuh / izin: JANGAN majukan hash (kalau dimajukan, verify melapor manipulasi palsu)
+      [[ -e "$AUDIT_FAIL_FLAG" ]] || now_iso > "$AUDIT_FAIL_FLAG" 2>/dev/null || true
+      logger -t kuma-agent -p user.crit "event=audit_write_failed severity=critical gagal menulis $AUDIT_LOG (disk penuh / izin?)" 2>/dev/null || true
+    fi
   ) 9>"$STATE_DIR/audit.lock"
 }
 
@@ -196,7 +227,7 @@ push() { # push TOKEN up|down "OK|WARNING|CRITICAL pesan" [nilai]
     [[ -n "$ping" ]] && args+=(--data-urlencode "ping=$ping")
     local tls=(); [[ "$ALLOW_INSECURE_HTTP" != 1 ]] && tls+=(--proto "=https" --tlsv1.2)
     [[ -n "$KUMA_CA_FILE" ]] && tls+=(--cacert "$KUMA_CA_FILE")
-    if curl -fsS -m 10 --retry 2 --retry-delay 2 -o /dev/null "${tls[@]}" -G \
+    if curl -fsS --connect-timeout 5 -m 8 --retry 1 --retry-delay 1 -o /dev/null "${tls[@]}" -G \
          "${KUMA_URL%/}/api/push/$token" "${args[@]}" 2>"$STATE_DIR/curl_err.$check"; then
       result=ok
     else
@@ -224,7 +255,8 @@ pct() { awk -v a="$1" -v b="$2" 'BEGIN{ if (b>0) printf "%.1f", a*100/b; else pr
 int() { printf '%.0f' "$1"; }
 human_kb() { awk -v k="$1" 'BEGIN{ if (k>=1048576) printf "%.1fG",k/1048576; else printf "%.0fM",k/1024 }'; }
 meminfo() { awk -v k="$1:" '$1==k{print $2}' /proc/meminfo; }
-unit_exists() { systemctl list-unit-files --no-legend "$1.service" 2>/dev/null | grep -q .; }
+sc() { timeout "$CMD_TIMEOUT" systemctl "$@"; }   # systemctl dengan batas waktu (D-Bus bisa macet)
+unit_exists() { sc list-unit-files --no-legend "$1.service" 2>/dev/null | grep -q .; }
 
 # ---------------------------------------------------------------------
 # CPU — sampling /proc/stat selama 1 detik
@@ -312,65 +344,209 @@ check_load() {
 # ---------------------------------------------------------------------
 # PM2
 # ---------------------------------------------------------------------
-pm2_jlist() {
-  local cmd=("$PM2_BIN" jlist)
-  if [[ "$PM2_USER" != "$(id -un)" ]]; then
-    local home; home=$(getent passwd "$PM2_USER" | cut -d: -f6)
-    cmd=(runuser -u "$PM2_USER" -- env HOME="$home" PATH="$(dirname "$PM2_BIN"):$PATH" "$PM2_BIN" jlist)
+pm2_query() { # pm2_query USER PM2_HOME(opsional) PM2_BIN -> PM2_RAW, PM2_JSON, PM2_HOME_USED
+  local user="$1" phome="$2" bin="$3" home envs=() bindir=""
+  home=$(getent passwd "$user" | cut -d: -f6)
+  PM2_HOME_USED="${phome:-$home/.pm2}"
+  envs=(HOME="$home")
+  [[ -n "$phome" ]] && envs+=(PM2_HOME="$phome")
+  [[ "$bin" == */* ]] && bindir="$(dirname "$bin"):"     # jangan pernah menaruh "." di PATH
+  PM2_RAW=""; PM2_JSON=""
+  [[ -z "$home" ]] && return 1
+  if [[ "$user" != "$(id -un)" ]]; then
+    PM2_RAW=$(timeout 20 runuser -u "$user" -- env "${envs[@]}" PATH="$bindir$PATH" "$bin" jlist 2>/dev/null)
+  else
+    PM2_RAW=$(timeout 20 env "${envs[@]}" PATH="$bindir$PATH" "$bin" jlist 2>/dev/null)
   fi
-  # buang baris non-JSON (warning pm2) sebelum '['
-  timeout 20 "${cmd[@]}" 2>/dev/null | sed -n '/^\[/,$p'
+  PM2_JSON=$(sed -n '/^\[/,$p' <<<"$PM2_RAW")   # buang baris peringatan pm2 sebelum '['
+}
+
+pm2_targets() { # cetak "label US user US home US bin" per PM2 (US = \x1f: kolom kosong tidak tergabung seperti tab)
+  local t label rest user home bin
+  if [[ -z "$PM2_TARGETS" ]]; then
+    printf '%s\x1f%s\x1f%s\x1f%s\n' "" "$PM2_USER" "$PM2_HOME_DIR" "$PM2_BIN"; return
+  fi
+  for t in $PM2_TARGETS; do
+    if [[ "$t" == *=* ]]; then label="${t%%=*}"; rest="${t#*=}"; else label=""; rest="$t"; fi
+    IFS=: read -r user home bin <<<"$rest"
+    printf '%s\x1f%s\x1f%s\x1f%s\n' "${label:-$user}" "$user" "$home" "${bin:-$PM2_BIN}"
+  done
+}
+
+pm2_in_list() { # pm2_in_list "DAFTAR" KEY NAMA -> cocok dengan "label/app" atau "app"
+  [[ " $1 " == *" $2 "* || " $1 " == *" $3 "* ]]
+}
+
+# Ringkasan per app (instance cluster digabung), aman untuk jq 1.5:
+# name total online bad restarts mem_sum_MB mem_max_MB cpu_max uptime_min_s mmr_pct el_p95_ms mode
+PM2_JQ='
+def num: if type=="number" then . elif type=="string" then (tonumber? // null) else null end;
+def axm($k): ((.pm2_env.axm_monitor // {})[$k].value // null) | num;
+(now*1000) as $now
+| group_by(.name)[]
+| { name: .[0].name, total: length,
+    online: (map(select(.pm2_env.status=="online")) | length),
+    bad: (map(select(.pm2_env.status!="online") | .pm2_env.status) | group_by(.) | map("\(.[0]):\(length)") | join(",")),
+    restarts: (map(.pm2_env.restart_time // 0) | add),
+    msum: ((map(.monit.memory // 0) | add) / 1048576 | floor),
+    mmax: ((map(.monit.memory // 0) | max) / 1048576 | floor),
+    cpu: (map(.monit.cpu // 0) | max | floor),
+    up: (map(select(.pm2_env.status=="online") | (($now - (.pm2_env.pm_uptime // $now)) / 1000 | floor))
+         | if length > 0 then min else -1 end),
+    mmr: (map(select(((.pm2_env.max_memory_restart // 0) | num // 0) > 0)
+              | ((.monit.memory // 0) * 100 / (.pm2_env.max_memory_restart | num)) | floor)
+          | if length > 0 then max else -1 end),
+    el: (map(axm("Event Loop Latency p95") // axm("Event Loop Latency") // empty)
+         | if length > 0 then (max * 10 | floor) / 10 else -1 end),
+    mode: ((.[0].pm2_env.exec_mode // "fork_mode") | sub("_mode$"; "")) }
+| [.name, .total, .online, (if .bad == "" then "-" else .bad end), .restarts, .msum, .mmax, .cpu, .up, .mmr, .el, .mode]
+| @tsv'
+
+pm2_expected() { # pm2_expected KEY NAMA -> jumlah instance minimal dari PM2_INSTANCES
+  local p; for p in $PM2_INSTANCES; do [[ "${p%:*}" == "$1" ]] && { echo "${p##*:}"; return; }; done
+  for p in $PM2_INSTANCES; do [[ "${p%:*}" == "$2" ]] && { echo "${p##*:}"; return; }; done
+}
+
+fmt_dur() { local s="$1"; ((s < 0)) && { echo "-"; return; }
+  if ((s < 120)); then echo "${s}s"; elif ((s < 7200)); then echo "$((s/60))m"; elif ((s < 172800)); then echo "$((s/3600))j"; else echo "$((s/86400))h"; fi; }
+
+pm2_restarts_window() { # jumlah restart app dalam PM2_RESTART_WINDOW_MIN menit terakhir (tahan reset counter)
+  local now win; now=$(date +%s); win=$(( PM2_RESTART_WINDOW_MIN * 60 ))
+  { cat "$STATE_DIR/pm2_hist" 2>/dev/null; } | awk -F'\t' -v a="$1" -v now="$now" -v win="$win" -v cur="$2" '
+    $2 == a && $1 >= now - win { v[++n] = $3 }
+    END { v[++n] = cur; d = 0; for (i = 2; i <= n; i++) { x = v[i] - v[i-1]; if (x > 0) d += x }; print d }'
+}
+
+# Nilai satu app -> P_LVL[app] (ok|warning|critical), P_WHY[app] (alasan), P_SUM[app] (ringkasan), P_MEM[app]
+declare -A P_LVL=() P_WHY=() P_SUM=() P_MEM=() P_RW=()
+pm2_eval() {
+  local name=$1 total=$2 online=$3 bad=$4 rs=$5 msum=$6 mmax=$7 cpu=$8 up=$9 mmr=${10} el=${11} mode=${12}
+  local pcrit=() pwarn=() want rw per n cf
+  [[ "$bad" != "-" ]] && pcrit+=("${bad//,/ }")
+  want=$(pm2_expected "$name" "${name##*/}")
+  [[ -n "$want" ]] && (( online < want )) && pcrit+=("instance online $online dari minimal $want")
+  # restart: dihitung per instance supaya `pm2 reload` saat deploy (1x per instance) tidak dianggap masalah
+  rw=$(pm2_restarts_window "$name" "$rs"); per=$(( (rw + total - 1) / total ))
+  if (( rw > 0 )); then
+    if (( per >= PM2_RESTART_CRIT )); then pcrit+=("crash loop ${rw}x restart/${PM2_RESTART_WINDOW_MIN}m")
+    elif (( per >= PM2_RESTART_WARN )); then pwarn+=("${rw}x restart/${PM2_RESTART_WINDOW_MIN}m")
+    fi
+  fi
+  # memori: mendekati max_memory_restart (PM2 akan me-restart paksa) atau melewati batas MB
+  (( mmr >= 0 && mmr >= PM2_MEM_MMR_WARN )) && pwarn+=("mem ${mmr}% dari max_memory_restart")
+  if (( PM2_MEM_CRIT_MB > 0 && mmax >= PM2_MEM_CRIT_MB )); then pcrit+=("mem ${mmax}MB/instance >= ${PM2_MEM_CRIT_MB}MB")
+  elif (( PM2_MEM_WARN_MB > 0 && mmax >= PM2_MEM_WARN_MB )); then pwarn+=("mem ${mmax}MB/instance >= ${PM2_MEM_WARN_MB}MB"); fi
+  # CPU tinggi terus-menerus (bukan lonjakan sesaat)
+  cf="$STATE_DIR/pm2_cpu.${name//[^a-zA-Z0-9_-]/_}"
+  n=0; (( cpu >= PM2_CPU_WARN )) && n=$(( $(cat "$cf" 2>/dev/null || echo 0) + 1 ))
+  [[ "$DRY_RUN" != 1 ]] && echo "$n" > "$cf"
+  (( n >= PM2_CPU_RUNS )) && pwarn+=("cpu ${cpu}% selama ${n} menit")
+  # event loop lag (dari metrik PM2/pm2-io bila tersedia)
+  if [[ "$el" != "-1" ]]; then
+    if awk -v e="$el" -v c="$PM2_EL_CRIT_MS" 'BEGIN{exit !(e >= c)}'; then pcrit+=("event loop p95 ${el}ms")
+    elif awk -v e="$el" -v w="$PM2_EL_WARN_MS" 'BEGIN{exit !(e >= w)}'; then pwarn+=("event loop p95 ${el}ms"); fi
+  fi
+  local sum="$name $online/$total"; [[ "$mode" == cluster ]] && sum+=" cluster"
+  sum+=", mem ${msum}MB, cpu ${cpu}%"; [[ "$el" != "-1" ]] && sum+=", el ${el}ms"
+  sum+=", up $(fmt_dur "$up"), restart ${rw}x/${PM2_RESTART_WINDOW_MIN}m"
+  P_SUM[$name]="$sum"; P_MEM[$name]="$msum"; P_RW[$name]="$rw"
+  if (( ${#pcrit[@]} )); then P_LVL[$name]=critical; P_WHY[$name]=$(IFS=';'; echo "${pcrit[*]}${pwarn[*]:+;${pwarn[*]}}" | sed 's/;/; /g')
+  elif (( ${#pwarn[@]} )); then P_LVL[$name]=warning; P_WHY[$name]=$(IFS=';'; echo "${pwarn[*]}" | sed 's/;/; /g')
+  else P_LVL[$name]=ok; P_WHY[$name]=""; fi
 }
 
 check_pm2() {
   local CHECK=pm2
   [[ -z "$TOKEN_PM2" && -z "$PM2_APP_TOKENS" && "$DRY_RUN" != 1 && "${COMPACT_CHECKS:-}" != *" pm2 "* ]] && return
-  command -v jq >/dev/null || { push "$TOKEN_PM2" down "jq belum terinstall"; return; }
-  local json; json=$(pm2_jlist)
-  if ! jq -e 'type=="array"' <<<"$json" >/dev/null 2>&1; then
-    push "$TOKEN_PM2" down "CRITICAL pm2 tidak merespon (daemon mati / user $PM2_USER salah / path pm2 salah)"; return
+  local targets ntarget label user phome bin
+  targets=$(pm2_targets); ntarget=$(grep -c . <<<"$targets")
+  local apps=() name key total online bad rs msum mmax cpu up mmr el mode
+  local tot=0 on=0 mem=0 rwt=0 ok_targets=0 pcrit=() pwarn=() glob=()
+  declare -A seen=() failed=()
+
+  while IFS=$'\x1f' read -r label user phome bin; do
+    local tag=""; (( ntarget > 1 )) && tag="$label: "
+    pm2_query "$user" "$phome" "$bin"
+    if ! jq -e 'type=="array"' <<<"$PM2_JSON" >/dev/null 2>&1; then
+      pcrit+=("${tag}pm2 tidak merespon (daemon mati / user $user salah / path pm2 salah)"); failed[$label]=1; continue
+    fi
+    ok_targets=$((ok_targets + 1))
+    local rows tapps=()
+    rows=$(jq -r "$PM2_JQ" <<<"$PM2_JSON")
+    while IFS=$'\t' read -r name total online bad rs msum mmax cpu up mmr el mode; do
+      [[ -z "$name" ]] && continue
+      key="$name"; (( ntarget > 1 )) && key="$label/$name"
+      pm2_in_list "$PM2_IGNORE" "$key" "$name" && continue
+      [[ -n "$PM2_APPS" ]] && ! pm2_in_list "$PM2_APPS" "$key" "$name" && continue
+      seen[$key]=1; seen[$name]=1; apps+=("$key"); tapps+=("$name")
+      tot=$((tot + total)); on=$((on + online)); mem=$((mem + msum))
+      pm2_eval "$key" "$total" "$online" "$bad" "$rs" "$msum" "$mmax" "$cpu" "$up" "$mmr" "$el" "$mode"
+      rwt=$((rwt + P_RW[$key]))
+      case "${P_LVL[$key]}" in
+        critical) pcrit+=("$key: ${P_WHY[$key]}") ;;
+        warning)  pwarn+=("$key: ${P_WHY[$key]}") ;;
+      esac
+      printf '%s\t%s\t%s\n' "$(date +%s)" "$key" "$rs" >> "$RUN_DIR/.pm2_hist_new"
+    done <<<"$rows"
+
+    # PM2 ini harus hidup lagi otomatis setelah reboot, dengan daftar app yang benar
+    if [[ "$PM2_CHECK_STARTUP" == 1 && ${#tapps[@]} -gt 0 ]]; then
+      if command -v systemctl >/dev/null && [[ "$(sc is-enabled "pm2-$user" 2>/dev/null)" != enabled ]]; then
+        glob+=("${tag}PM2 tidak otomatis jalan setelah reboot (pm2-$user.service belum enabled: jalankan 'pm2 startup')")
+      fi
+      local dump="$PM2_HOME_USED/dump.pm2" unsaved
+      if [[ ! -s "$dump" ]]; then glob+=("${tag}belum pernah 'pm2 save': app tidak kembali setelah reboot")
+      else
+        unsaved=$(comm -23 <(printf '%s\n' "${tapps[@]}" | sort -u) <(jq -r '.[].name' "$dump" 2>/dev/null | sort -u) | tr '\n' ' ')
+        [[ -n "${unsaved// /}" ]] && glob+=("${tag}belum di-'pm2 save': ${unsaved% }")
+      fi
+    fi
+    grep -q 'out-of-date' <<<"$PM2_RAW" && glob+=("${tag}PM2 di memori beda versi dengan yang terpasang ('pm2 update' saat maintenance)")
+  done <<<"$targets"
+
+  local a; for a in $PM2_APPS; do [[ -z "${seen[$a]:-}" ]] && pcrit+=("$a: tidak ada di PM2 (missing)"); done
+
+  # riwayat restart untuk jendela waktu berikutnya
+  if [[ "$DRY_RUN" != 1 && -s "$RUN_DIR/.pm2_hist_new" ]]; then
+    local keep=$(( $(date +%s) - PM2_RESTART_WINDOW_MIN * 60 - 300 ))
+    { awk -F'\t' -v k="$keep" '$1 >= k' "$STATE_DIR/pm2_hist" 2>/dev/null; cat "$RUN_DIR/.pm2_hist_new"; } > "$STATE_DIR/pm2_hist.tmp" \
+      && mv -f "$STATE_DIR/pm2_hist.tmp" "$STATE_DIR/pm2_hist"
   fi
 
-  # name status restart mem(MB) cpu
-  local rows; rows=$(jq -r '.[] | [.name, .pm2_env.status, (.pm2_env.restart_time // 0),
-                  ((.monit.memory // 0)/1048576|floor), (.monit.cpu // 0)] | @tsv' <<<"$json")
-
-  local total=0 online=0 mem=0 bad=() restarted=() name st rs m c prev
-  local sf="$STATE_DIR/pm2_restarts"; touch "$sf"
-  declare -A seen=()
-  while IFS=$'\t' read -r name st rs m c; do
-    [[ -z "$name" ]] && continue
-    [[ " $PM2_IGNORE " == *" $name "* ]] && continue
-    [[ -n "$PM2_APPS" && " $PM2_APPS " != *" $name "* ]] && continue
-    seen[$name]=1; total=$((total+1)); mem=$((mem+m))
-    if [[ "$st" == online ]]; then online=$((online+1)); else bad+=("$name($st)"); fi
-    prev=$(awk -v n="$name" '$1==n{print $2}' "$sf" | tail -1)
-    [[ -n "$prev" && "$rs" -gt "$prev" ]] && restarted+=("$name+$((rs-prev))")
-  done <<<"$rows"
-  # simpan jumlah restart untuk run berikutnya
-  awk -F'\t' '{print $1, $3}' <<<"$rows" > "$sf"
-
-  # app wajib yang hilang dari pm2
-  local a; for a in $PM2_APPS; do [[ -z "${seen[$a]:-}" ]] && bad+=("$a(missing)"); done
-
-  local extra=""; [[ ${#restarted[@]} -gt 0 ]] && extra=" | restart: ${restarted[*]}"
-  if [[ ${#bad[@]} -gt 0 ]]; then
-    push "$TOKEN_PM2" down "CRITICAL PM2 $online/$total online | bermasalah: ${bad[*]}$extra" "$online"
-  elif [[ $total -eq 0 ]]; then
-    push "$TOKEN_PM2" down "CRITICAL PM2 tidak ada proses" 0
+  local tail=""; (( ${#glob[@]} )) && tail=" | $(IFS='|'; echo "${glob[*]}" | sed 's/|/ | /g')"
+  local scope="PM2"; (( ntarget > 1 )) && scope="PM2 ($ok_targets/$ntarget daemon)"
+  if (( ok_targets == 0 )); then
+    push "$TOKEN_PM2" down "CRITICAL $(IFS='|'; echo "${pcrit[*]}" | sed 's/|/ | /g')"
+  elif (( ${#pcrit[@]} )); then
+    push "$TOKEN_PM2" down "CRITICAL $scope $on/$tot online | $(IFS='|'; echo "${pcrit[*]}" | sed 's/|/ | /g')${pwarn[*]:+ | $(IFS='|'; echo "${pwarn[*]}" | sed 's/|/ | /g')}$tail" "$on"
+  elif (( tot == 0 )); then
+    push "$TOKEN_PM2" down "CRITICAL $scope tidak ada proses" 0
+  elif (( ${#pwarn[@]} || ${#glob[@]} )); then
+    push "$TOKEN_PM2" up "WARNING $scope $on/$tot online${pwarn[*]:+ | $(IFS='|'; echo "${pwarn[*]}" | sed 's/|/ | /g')}$tail" "$on"
   else
-    push "$TOKEN_PM2" up "OK PM2 $online/$total online, mem ${mem}MB$extra" "$online"
+    push "$TOKEN_PM2" up "OK $scope ${#apps[@]} app, $on/$tot instance online, mem ${mem}MB, restart ${rwt}x/${PM2_RESTART_WINDOW_MIN}m$( (( rwt > 0 )) && echo ' (wajar, mis. deploy)')" "$on"
   fi
 
-  # monitor per app (opsional)
-  local pair app tok
+  # monitor per app (opsional): "app:TOKEN" atau "label/app:TOKEN"
+  local pair app tok k cand
   for pair in $PM2_APP_TOKENS; do
-    app="${pair%%:*}"; tok="${pair#*:}"; CHECK="pm2_$app"
-    IFS=$'\t' read -r name st rs m c < <(awk -F'\t' -v n="$app" '$1==n' <<<"$rows" | head -1)
-    if [[ -z "${name:-}" ]]; then push "$tok" down "CRITICAL pm2 app '$app' tidak ditemukan"
-    elif [[ "$st" == online ]]; then push "$tok" up "OK $app online, mem ${m}MB, cpu ${c}%, restart $rs" "$m"
-    else push "$tok" down "CRITICAL $app status $st (restart $rs)"; fi
-    name=""
+    app="${pair%%:*}"; tok="${pair#*:}"; CHECK="pm2_${app//\//_}"
+    k=""
+    if (( ntarget > 1 )) && [[ "$app" != */* ]]; then
+      # beberapa PM2: label wajib, supaya monitor tidak "pindah" ke app lain bernama sama saat satu PM2 mati
+      push "$tok" down "CRITICAL ada $ntarget PM2 di server ini: tulis '$app' sebagai label/$app di PM2_APP_TOKENS"; continue
+    elif [[ "$app" == */* && -n "${failed[${app%%/*}]:-}" ]]; then
+      push "$tok" down "CRITICAL PM2 '${app%%/*}' tidak merespon (daemon mati?), app $app tidak bisa dicek"; continue
+    elif [[ -n "${P_LVL[$app]:-}" ]]; then k="$app"
+    else
+      for cand in "${!P_LVL[@]}"; do [[ "${cand##*/}" == "$app" ]] && { [[ -z "$k" ]] && k="$cand" || k="AMBIGU"; }; done
+    fi
+    if (( ok_targets == 0 )); then push "$tok" down "CRITICAL pm2 tidak merespon"
+    elif [[ "$k" == AMBIGU ]]; then push "$tok" down "CRITICAL app '$app' ada di beberapa PM2: tulis sebagai label/$app di PM2_APP_TOKENS"
+    elif [[ -z "$k" ]]; then push "$tok" down "CRITICAL pm2 app '$app' tidak ditemukan"
+    elif [[ "${P_LVL[$k]}" == critical ]]; then push "$tok" down "CRITICAL ${P_SUM[$k]} | ${P_WHY[$k]}" "${P_MEM[$k]}"
+    elif [[ "${P_LVL[$k]}" == warning ]]; then push "$tok" up "WARNING ${P_SUM[$k]} | ${P_WHY[$k]}" "${P_MEM[$k]}"
+    else push "$tok" up "OK ${P_SUM[$k]}" "${P_MEM[$k]}"; fi
   done
 }
 
@@ -382,15 +558,15 @@ check_php() {
   local units=() u bad=() ok=()
   if [[ -n "$PHP_FPM_UNITS" ]]; then read -r -a units <<<"$PHP_FPM_UNITS"
   else
-    mapfile -t units < <(systemctl list-unit-files --no-legend --type=service 'php*-fpm*' 2>/dev/null \
+    mapfile -t units < <(sc list-unit-files --no-legend --type=service 'php*-fpm*' 2>/dev/null \
                           | awk '{sub(/\.service$/,"",$1); print $1}' | grep -v '@')
   fi
   if [[ ${#units[@]} -eq 0 ]]; then push "$TOKEN_PHP" down "CRITICAL service php-fpm tidak ditemukan"; return; fi
 
   for u in "${units[@]}"; do
     # lewati versi yang terinstall tapi memang disabled
-    if [[ -z "$PHP_FPM_UNITS" ]] && ! systemctl is-enabled --quiet "$u" 2>/dev/null; then continue; fi
-    if systemctl is-active --quiet "$u"; then ok+=("$u"); else bad+=("$u($(systemctl is-active "$u" 2>/dev/null))"); fi
+    if [[ -z "$PHP_FPM_UNITS" ]] && ! sc is-enabled --quiet "$u" 2>/dev/null; then continue; fi
+    if sc is-active --quiet "$u"; then ok+=("$u"); else bad+=("$u($(sc is-active "$u" 2>/dev/null))"); fi
   done
   local workers; workers=$(pgrep -c -f 'php-fpm: pool' 2>/dev/null); workers=${workers:-0}
 
@@ -417,8 +593,8 @@ check_nginx() {
   local CHECK=nginx
   local bad=() info=() ping=""
   if ! unit_exists "$NGINX_UNIT"; then push "$TOKEN_NGINX" down "CRITICAL service $NGINX_UNIT tidak ditemukan"; return; fi
-  if systemctl is-active --quiet "$NGINX_UNIT"; then info+=("active")
-  else bad+=("service $(systemctl is-active "$NGINX_UNIT" 2>/dev/null)"); fi
+  if sc is-active --quiet "$NGINX_UNIT"; then info+=("active")
+  else bad+=("service $(sc is-active "$NGINX_UNIT" 2>/dev/null)"); fi
 
   local workers; workers=$(pgrep -c -f 'nginx: worker process' 2>/dev/null); workers=${workers:-0}
   info+=("$workers worker")
@@ -454,8 +630,8 @@ check_mysql() {
   local unit="$MYSQL_UNIT" u client bad=() info=() warn=0
   if [[ -z "$unit" ]]; then for u in mysql mariadb mysqld; do unit_exists "$u" && { unit=$u; break; }; done; fi
   if [[ -z "$unit" ]]; then push "$TOKEN_MYSQL" down "CRITICAL service mysql/mariadb tidak ditemukan (isi MYSQL_UNIT, atau \"none\" untuk MySQL di Docker/remote)"; return; fi
-  if [[ "$unit" != none ]] && ! systemctl is-active --quiet "$unit"; then
-    push "$TOKEN_MYSQL" down "CRITICAL service $unit $(systemctl is-active "$unit" 2>/dev/null)"; return
+  if [[ "$unit" != none ]] && ! sc is-active --quiet "$unit"; then
+    push "$TOKEN_MYSQL" down "CRITICAL service $unit $(sc is-active "$unit" 2>/dev/null)"; return
   fi
   client=$(command -v mysql || command -v mariadb)
   [[ -z "$client" ]] && { push "$TOKEN_MYSQL" down "CRITICAL client mysql/mariadb tidak terinstall"; return; }
@@ -528,8 +704,8 @@ check_redis() {
   local unit="$REDIS_UNIT" u bad=() info=() warn=0
   if [[ -z "$unit" ]]; then for u in redis-server redis valkey-server valkey; do unit_exists "$u" && { unit=$u; break; }; done; fi
   if [[ -z "$unit" ]]; then push "$TOKEN_REDIS" down "CRITICAL service redis tidak ditemukan (isi REDIS_UNIT, atau \"none\" untuk Redis di Docker/remote)"; return; fi
-  if [[ "$unit" != none ]] && ! systemctl is-active --quiet "$unit"; then
-    push "$TOKEN_REDIS" down "CRITICAL service $unit $(systemctl is-active "$unit" 2>/dev/null)"; return
+  if [[ "$unit" != none ]] && ! sc is-active --quiet "$unit"; then
+    push "$TOKEN_REDIS" down "CRITICAL service $unit $(sc is-active "$unit" 2>/dev/null)"; return
   fi
   command -v redis-cli >/dev/null || { push "$TOKEN_REDIS" down "CRITICAL redis-cli tidak terinstall"; return; }
 
@@ -590,26 +766,48 @@ check_redis() {
 # ---------------------------------------------------------------------
 check_time() {
   local CHECK=time
-  local synced ntp off_ms="" src="" tz o
+  local synced="" ntp="" off_ms="" src="" tz o st tr peer
   tz="$(date +%Z) $(date +%:z)"
-  if ! command -v timedatectl >/dev/null; then
-    push "$TOKEN_TIME" down "CRITICAL timedatectl tidak tersedia, sinkronisasi waktu tidak dapat diverifikasi"; return
+  local tdc=0 rc
+  command -v timedatectl >/dev/null && tdc=1
+  if (( tdc )); then
+    synced=$(timeout "$CMD_TIMEOUT" timedatectl show -p NTPSynchronized --value 2>/dev/null); rc=$?
+    (( rc == 124 )) && tdc=0          # timedatectl macet: jangan dipanggil lagi di run ini
+    (( tdc )) && ntp=$(timeout "$CMD_TIMEOUT" timedatectl show -p NTP --value 2>/dev/null)
+    if (( tdc )) && [[ -z "$synced" ]]; then
+      # systemd < 239 (Ubuntu 18.04 dan lebih lama) belum punya `timedatectl show`
+      st=$(timeout "$CMD_TIMEOUT" timedatectl status 2>/dev/null)
+      synced=$(awk -F': *' '/(System clock|NTP) synchronized/{print $2; exit}' <<<"$st")
+      ntp=$(awk -F': *' '/NTP service|Network time on|systemd-timesyncd.service active/{print $2; exit}' <<<"$st")
+      case "$ntp" in active) ntp=yes ;; inactive) ntp=no ;; esac
+    fi
   fi
-  synced=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
-  ntp=$(timedatectl show -p NTP --value 2>/dev/null)
-  if command -v chronyc >/dev/null && chronyc -n tracking >/dev/null 2>&1; then
-    off_ms=$(chronyc -n tracking | awk -F': *' '/^System time/{split($2,a," "); v=a[1]*1000; if (a[3]=="slow") v=-v; printf "%.0f", v}')
-    src=$(chronyc -n tracking | awk -F': *' '/^Reference ID/{print $2}' | sed 's/.*(\(.*\))/\1/')
-  elif timedatectl timesync-status >/dev/null 2>&1; then
-    o=$(timedatectl timesync-status | awk -F': *' '/Offset/{print $2}')
-    off_ms=$(awk -v o="$o" 'BEGIN{v=o; sub(/^\+/,"",v); m=1000;
+  if command -v chronyc >/dev/null && tr=$(timeout 5 chronyc -n tracking 2>/dev/null) && [[ -n "$tr" ]]; then
+    off_ms=$(awk -F': *' '/^System time/{split($2,a," "); v=a[1]*1000; if (a[3]=="slow") v=-v; printf "%.0f", v}' <<<"$tr")
+    src=$(awk -F': *' '/^Reference ID/{print $2}' <<<"$tr" | sed 's/.*(\(.*\))/\1/')
+    if [[ -z "$synced" ]]; then
+      if grep -q '^Leap status *: Normal' <<<"$tr"; then synced=yes; else synced=no; fi
+      ntp=chrony
+    fi
+  elif (( tdc )) && o=$(timeout "$CMD_TIMEOUT" timedatectl timesync-status 2>/dev/null) && [[ -n "$o" ]]; then
+    off_ms=$(awk -F': *' '/Offset/{v=$2; sub(/^\+/,"",v); m=1000;
       if (v ~ /us$/) m=0.001; else if (v ~ /ms$/) m=1; else if (v ~ /min$/) m=60000;
-      sub(/[a-z]+$/,"",v); printf "%.0f", v*m}')
-    src=$(timedatectl timesync-status | awk -F': *' '/Server/{print $2}')
+      sub(/[a-z]+$/,"",v); printf "%.0f", v*m; exit}' <<<"$o")
+    src=$(awk -F': *' '/Server/{print $2; exit}' <<<"$o")
+  elif command -v ntpq >/dev/null && o=$(timeout 5 ntpq -pn 2>/dev/null); then
+    peer=$(awk '/^\*/{print; exit}' <<<"$o")              # '*' = peer yang dipakai ntpd
+    if [[ -n "$peer" ]]; then
+      off_ms=$(awk '{printf "%.0f", $9}' <<<"$peer"); src=$(awk '{print substr($1,2)}' <<<"$peer")
+      [[ -z "$synced" ]] && { synced=yes; ntp=ntpd; }
+    elif [[ -z "$synced" ]]; then synced=no; ntp=ntpd
+    fi
+  fi
+  if [[ -z "$synced" ]]; then
+    push "$TOKEN_TIME" down "CRITICAL sinkronisasi waktu tidak dapat diverifikasi (timedatectl/chronyc/ntpq tidak tersedia atau macet)"; return
   fi
   local abs="${off_ms#-}"
   if [[ "$synced" != yes ]]; then
-    push "$TOKEN_TIME" down "CRITICAL waktu TIDAK tersinkron NTP (NTP service=$ntp), zona $tz" "${abs:-}"
+    push "$TOKEN_TIME" down "CRITICAL waktu TIDAK tersinkron NTP (NTP service=${ntp:-?}), zona $tz" "${abs:-}"
   elif [[ -n "$abs" && "$abs" -gt "$TIME_MAX_OFFSET_MS" ]]; then
     push "$TOKEN_TIME" down "CRITICAL offset waktu ${off_ms}ms melebihi batas ${TIME_MAX_OFFSET_MS}ms (sumber ${src:-?})" "$abs"
   else
@@ -668,12 +866,12 @@ cmd_report() {
     echo
     echo "EVENT KEAMANAN & PERUBAHAN (periode ini):"
     zcat -f "${files[@]}" 2>/dev/null | jq -r --argjson s "$since" '
-        select(.epoch >= $s and .type=="event" and (.event|IN("incident_open","incident_close")|not))
+        select(.epoch >= $s and .type=="event" and ((.event=="incident_open" or .event=="incident_close")|not))
         | "  \(.ts)  \(.severity|ascii_upcase)  \(.event)  \(.message)"' | tail -n 50
     echo
     echo "INSIDEN (50 terakhir):"
     zcat -f "${files[@]}" 2>/dev/null | jq -r --argjson s "$since" '
-        select(.epoch >= $s and .type=="event" and (.event|IN("incident_open","incident_close")))
+        select(.epoch >= $s and .type=="event" and (.event=="incident_open" or .event=="incident_close"))
         | "  \(.ts)  \(if .event=="incident_open" then "DOWN" else "UP  " end)  \(.message)"' | tail -n 50
   fi
 }
@@ -729,6 +927,11 @@ check_security() {
     fi
   elif [[ -s "$STATE_DIR/audit_last_hash" && ! -f "$AUDIT_LOG" ]] && ! ls "$LOG_DIR"/audit.log.* >/dev/null 2>&1; then
     problems+=("audit log HILANG ($AUDIT_LOG)")
+  fi
+
+  # a2. audit log gagal ditulis (disk penuh / izin)
+  if [[ -e "$AUDIT_FAIL_FLAG" ]]; then
+    problems+=("audit log GAGAL ditulis sejak $(cat "$AUDIT_FAIL_FLAG" 2>/dev/null) (disk penuh / izin $LOG_DIR?)")
   fi
 
   # b. kondisi yang masih berlangsung
@@ -864,6 +1067,272 @@ push_disabled() { # push_disabled CHECK
 }
 
 # ---------------------------------------------------------------------
+# KEANDALAN: watchdog per check, isolasi error, ringkasan run
+# Setiap check jalan di proses sendiri. Kalau crash, tetap dikirim DOWN
+# dengan pesan error-nya. Kalau macet lebih dari CHECK_TIMEOUT detik,
+# prosesnya (beserta anak-anaknya) dihentikan dan monitornya dikirim DOWN.
+# Check lain tidak ikut terganggu.
+# ---------------------------------------------------------------------
+declare -A RUNNING=()     # pid -> nama check
+TIMED_OUT=()
+
+tree_pids() { local p="$1" c; echo "$p"; for c in $(pgrep -P "$p" 2>/dev/null); do tree_pids "$c"; done; }
+
+kill_tree() { # hentikan proses & semua turunannya: TERM, lalu KILL setelah 1 detik
+  local pids; pids=$(tree_pids "$1" | tr '\n' ' ')
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null; sleep 1
+  # shellcheck disable=SC2086
+  kill -KILL $pids 2>/dev/null
+  return 0
+}
+
+fallback_push() { # fallback_push CHECK "pesan" -> kirim DOWN ke monitor check tsb
+  local CHECK="$1" var="${TOK[$1]:-}" tok=""
+  [[ -n "$var" ]] && tok="${!var:-}"
+  push "$tok" down "CRITICAL $2"
+}
+
+run_one() { # dijalankan di subshell latar belakang
+  local c="$1" errf="$RUN_DIR/.$1.err" rc var tok="" last
+  ( "check_$c" ) 2>"$errf"
+  rc=$?
+  var="${TOK[$c]:-}"; [[ -n "$var" ]] && tok="${!var:-}"
+  if [[ ! -e "$RUN_DIR/$c" ]] && [[ $rc -ne 0 || -n "$tok" ]]; then
+    last=$(grep -v '^[[:space:]]*$' "$errf" 2>/dev/null | tail -1 | cut -c1-160)
+    fallback_push "$c" "check $c gagal dijalankan (exit $rc)${last:+: $last}"
+    [[ "$DRY_RUN" != 1 ]] && event check_error warning "Check $c gagal (exit $rc): ${last:-tanpa pesan}" "$(jq -nc --arg c "$c" '{check:$c}')"
+  fi
+  [[ -s "$errf" ]] && sed "s/^/[$c] /" "$errf" >&2   # tetap terlihat di journalctl
+  return 0
+}
+
+start_check() {
+  ( exec 7>&-; run_one "$1" ) &     # fd 7 = run lock, jangan diwariskan ke proses check
+  RUNNING[$!]="$1"
+}
+
+wait_checks() { # tunggu semua check yang berjalan, maksimal CHECK_TIMEOUT detik
+  local deadline=$(( SECONDS + CHECK_TIMEOUT )) pid c
+  while (( ${#RUNNING[@]} > 0 )); do
+    for pid in "${!RUNNING[@]}"; do
+      if ! kill -0 "$pid" 2>/dev/null; then wait "$pid" 2>/dev/null; unset "RUNNING[$pid]"; fi
+    done
+    (( ${#RUNNING[@]} == 0 )) && break
+    if (( SECONDS >= deadline )); then
+      for pid in "${!RUNNING[@]}"; do
+        c="${RUNNING[$pid]}"
+        kill_tree "$pid"; wait "$pid" 2>/dev/null; unset "RUNNING[$pid]"
+        TIMED_OUT+=("$c")
+        [[ -e "$RUN_DIR/$c" ]] || fallback_push "$c" "check $c tidak selesai dalam ${CHECK_TIMEOUT} detik dan dihentikan (proses macet?)"
+        [[ "$DRY_RUN" != 1 ]] && event check_timeout warning "Check $c dihentikan setelah ${CHECK_TIMEOUT} detik" "$(jq -nc --arg c "$c" '{check:$c}')"
+      done
+      break
+    fi
+    sleep 0.2
+  done
+}
+
+write_run_summary() { # ringkasan run terakhir untuk `kuma-agent.sh status`
+  [[ "$DRY_RUN" == 1 ]] && return 0
+  local f c st sev val raw checks='{}' to
+  for f in "$RUN_DIR"/*; do
+    [[ -f "$f" ]] || continue
+    c="${f##*/}"
+    IFS=$'\x1f' read -r st sev val raw < "$f"
+    checks=$(jq -c --arg c "$c" --arg st "$st" --arg sv "$sev" --arg v "$val" --arg m "$raw" \
+             '. + {($c): {status:$st, severity:$sv, value:$v, message:$m}}' <<<"$checks")
+  done
+  to=$(printf '%s\n' "${TIMED_OUT[@]:+${TIMED_OUT[@]}}" | jq -R . | jq -sc 'map(select(. != ""))')
+  jq -n --arg ts "$(now_iso)" --argjson ep "$(date +%s)" --argjson d "$SECONDS" --argjson sp "${SPREAD_SLEPT:-0}" \
+        --arg v "$AGENT_VERSION" --arg mode "$MONITOR_MODE" --argjson c "$checks" --argjson to "$to" \
+     '{ts:$ts, epoch:$ep, duration_s:$d, spread_s:$sp, agent:$v, mode:$mode, checks:$c, timed_out:$to}' \
+     > "$STATE_DIR/last_run.json.tmp" 2>/dev/null && mv -f "$STATE_DIR/last_run.json.tmp" "$STATE_DIR/last_run.json"
+}
+
+# ---------------------------------------------------------------------
+# kuma-agent.sh status — kesehatan agent sendiri
+# ---------------------------------------------------------------------
+cmd_status() {
+  local f="$STATE_DIR/last_run.json" rc=0 age now
+  echo "kuma-agent $AGENT_VERSION — host $HOST — mode $MONITOR_MODE"
+  if command -v systemctl >/dev/null; then
+    local ta tn
+    ta=$(sc is-active kuma-agent.timer 2>/dev/null); tn=$(sc show kuma-agent.timer -p NextElapseUSecRealtime --value 2>/dev/null)
+    printf 'Timer      : %s, run berikutnya %s\n' "${ta:-?}" "${tn:-?}"
+  fi
+  if [[ ! -s "$f" ]]; then echo "Run terakhir: belum ada (agent belum pernah jalan)"; return 1; fi
+  now=$(date +%s); age=$(( now - $(jq -r '.epoch' "$f") ))
+  printf 'Run terakhir: %s (%s detik lalu), durasi %s detik (termasuk jeda sebar %s detik)\n' \
+    "$(jq -r '.ts' "$f")" "$age" "$(jq -r '.duration_s' "$f")" "$(jq -r '.spread_s' "$f")"
+  echo
+  jq -r '.checks | to_entries | sort_by(.key)[] |
+         [.key, .value.status, .value.severity, .value.message[0:90]] | @tsv' "$f" \
+    | awk -F'\t' '{printf "  %-10s %-5s %-9s %s\n", $1, $2, $3, $4}'
+  echo
+  if (( age > 180 )); then echo "MASALAH  run terakhir lebih dari 3 menit lalu: cek 'systemctl status kuma-agent.timer' & 'journalctl -u kuma-agent'"; rc=1; fi
+  if [[ "$(jq '.timed_out|length' "$f")" != 0 ]]; then echo "MASALAH  check dihentikan karena macet: $(jq -r '.timed_out|join(", ")' "$f")"; rc=1; fi
+  if [[ -s "$STATE_DIR/overlap_count" ]]; then echo "MASALAH  run bertumpuk $(cat "$STATE_DIR/overlap_count")x berturut-turut"; rc=1; fi
+  if [[ -e "$AUDIT_FAIL_FLAG" ]]; then echo "MASALAH  audit log gagal ditulis sejak $(cat "$AUDIT_FAIL_FLAG")"; rc=1; fi
+  if [[ -s "$STATE_DIR/security_pending" ]]; then echo "PERHATIAN $(wc -l < "$STATE_DIR/security_pending") event keamanan menunggu review (kuma-agent.sh security)"; fi
+  (( rc == 0 )) && echo "Agent sehat. (Status layanan yang dimonitor: lihat tabel di atas / dashboard Kuma.)"
+  return $rc
+}
+
+# ---------------------------------------------------------------------
+# kuma-agent.sh check-config [--online] — validasi config sebelum dipakai
+# ---------------------------------------------------------------------
+cmd_check_config() {
+  local online=0 E=0 W=0 v w c t n
+  [[ "${1:-}" == --online ]] && online=1
+  ok()   { printf '  OK     %s\n' "$*"; }
+  warn() { printf '  WARN   %s\n' "$*"; W=$((W+1)); }
+  err()  { printf '  ERROR  %s\n' "$*"; E=$((E+1)); }
+  isnum() { [[ "$1" =~ ^[0-9]+$ ]]; }
+  echo "Memeriksa $CONF (kuma-agent $AGENT_VERSION)"
+
+  # 1. dependensi
+  local miss=()
+  for c in curl jq perl flock timeout sha256sum logger awk sed pgrep; do command -v "$c" >/dev/null || miss+=("$c"); done
+  if [[ ${#miss[@]} -gt 0 ]]; then err "program belum terpasang: ${miss[*]}"; else ok "program pendukung lengkap"; fi
+
+  # 2. izin file config
+  local perm owner; read -r perm owner < <(stat -c '%a %U' "$CONF" 2>/dev/null)
+  if config_perm_insecure; then warn "izin config $perm milik $owner (harus 600 milik root): chown root:root $CONF && chmod 600 $CONF"
+  else ok "izin config $perm milik $owner"; fi
+
+  # 3. nama variabel tidak dikenal (salah ketik)
+  local known used unknown
+  known=$(grep -oE '\b[A-Z][A-Z0-9_]{2,}\b' "$0" | sort -u)
+  [[ -r "${CONF}.example" ]] && known=$(printf '%s\n%s\n' "$known" "$(grep -oE '^[[:space:]]*[A-Z][A-Z0-9_]*=' "${CONF}.example" | tr -d ' =')" | sort -u)
+  used=$(awk '/^[[:space:]]*#/{next} { n=split($0,p,";"); for(i=1;i<=n;i++) if (match(p[i], /^[[:space:]]*[A-Z][A-Z0-9_]*=/)) { v=substr(p[i],RSTART,RLENGTH); gsub(/[[:space:]=]/,"",v); print v } }' "$CONF" | sort -u)
+  unknown=$(comm -13 <(echo "$known") <(echo "$used") | tr '\n' ' ')
+  if [[ -n "${unknown// /}" ]]; then warn "setting tidak dikenal (salah ketik?): $unknown"; else ok "semua nama setting dikenal"; fi
+
+  # 4. URL Kuma
+  if [[ -z "$KUMA_URL" ]]; then err "KUMA_URL kosong"
+  elif [[ "$KUMA_URL" == *"/api/push"* ]]; then err "KUMA_URL cukup alamat server (mis. https://kuma.domain.com), bukan Push URL"
+  elif [[ "$KUMA_URL" != https://* ]]; then
+    if [[ "$ALLOW_INSECURE_HTTP" == 1 ]]; then warn "KUMA_URL memakai http:// (ALLOW_INSECURE_HTTP=1): catat sebagai risiko ISO"
+    else err "KUMA_URL harus https:// (atau set ALLOW_INSECURE_HTTP=1 untuk jaringan internal tertutup)"; fi
+  elif [[ "$KUMA_URL" == *example.com* ]]; then err "KUMA_URL masih contoh ($KUMA_URL)"
+  else ok "KUMA_URL $KUMA_URL"; fi
+  if [[ -n "$KUMA_CA_FILE" && ! -r "$KUMA_CA_FILE" ]]; then err "KUMA_CA_FILE tidak bisa dibaca: $KUMA_CA_FILE"; fi
+
+  # 5. token: format & duplikat (duplikat = monitor berkedip / salah tempat)
+  declare -A seen=()
+  local filled=0 pair app e0=$E
+  for v in TOKEN_CPU TOKEN_RAM TOKEN_SWAP TOKEN_DISK TOKEN_LOAD TOKEN_TIME TOKEN_PM2 TOKEN_PHP TOKEN_NGINX \
+           TOKEN_MYSQL TOKEN_REDIS TOKEN_SECURITY TOKEN_RESOURCE TOKEN_SERVICE; do
+    t="${!v:-}"; [[ -z "$t" ]] && continue
+    filled=$((filled+1))
+    [[ "$t" =~ ^[A-Za-z0-9_-]{4,64}$ ]] || err "$v format tidak valid (salin hanya bagian setelah /api/push/)"
+    if [[ -n "${seen[$t]:-}" ]]; then err "$v sama dengan ${seen[$t]}: dua check akan mengirim ke monitor yang sama"; else seen[$t]="$v"; fi
+  done
+  for pair in $PM2_APP_TOKENS; do
+    app="${pair%%:*}"; t="${pair#*:}"
+    [[ "$pair" == *:* && -n "$t" ]] || { err "PM2_APP_TOKENS '$pair' harus berformat namaapp:TOKEN"; continue; }
+    filled=$((filled+1))
+    if [[ -n "${seen[$t]:-}" ]]; then err "token pm2 app '$app' sama dengan ${seen[$t]}"; else seen[$t]="PM2:$app"; fi
+  done
+  if (( filled == 0 )); then err "belum ada token yang diisi"; elif (( E == e0 )); then ok "$filled token terisi, format benar, tidak ada duplikat"; fi
+  if [[ "$MONITOR_MODE" == compact ]]; then
+    for v in TOKEN_RESOURCE TOKEN_SERVICE TOKEN_SECURITY; do [[ -n "${!v:-}" ]] || warn "mode compact: $v kosong"; done
+  elif [[ "$MONITOR_MODE" != detail ]]; then err "MONITOR_MODE harus detail atau compact"; fi
+
+  # 6. ambang batas
+  e0=$E
+  for w in CPU RAM SWAP DISK INODE LOAD MYSQL_CONN REDIS_MEM MYSQL_REPL_LAG; do
+    v="${w}_WARN"; c="${w}_CRIT"
+    [[ -z "${!v:-}" && -z "${!c:-}" ]] && continue
+    if ! isnum "${!v:-x}" || ! isnum "${!c:-x}"; then err "$v/$c harus angka bulat (sekarang '${!v:-}'/'${!c:-}')"; continue; fi
+    (( ${!v} < ${!c} )) || err "$v (${!v}) harus lebih kecil dari $c (${!c})"
+    case "$w" in LOAD|MYSQL_REPL_LAG) ;; *) (( ${!c} <= 100 )) || err "$c lebih dari 100%";; esac
+  done
+  isnum "$TIME_MAX_OFFSET_MS" || err "TIME_MAX_OFFSET_MS harus angka"
+  if ! isnum "$CHECK_TIMEOUT" || (( CHECK_TIMEOUT < 5 || CHECK_TIMEOUT > 35 )); then err "CHECK_TIMEOUT harus 5-35 detik"; fi
+  if ! isnum "$PUSH_SPREAD_SEC" || (( PUSH_SPREAD_SEC > 15 )); then err "PUSH_SPREAD_SEC harus 0-15 detik"; fi
+  if isnum "$CHECK_TIMEOUT" && isnum "$PUSH_SPREAD_SEC" && (( CHECK_TIMEOUT + PUSH_SPREAD_SEC > 40 )); then
+    err "CHECK_TIMEOUT + PUSH_SPREAD_SEC maksimal 40 detik (run harus selesai sebelum menit berikutnya)"; fi
+  (( E == e0 )) && ok "ambang batas dan batas waktu valid"
+
+  # 7. pilihan lain
+  for c in $DISABLED_CHECKS; do
+    [[ " cpu ram swap disk load time pm2 php nginx mysql redis " == *" $c "* ]] || err "DISABLED_CHECKS: '$c' bukan nama check"
+  done
+  [[ "$LOG_SYSLOG" =~ ^(off|events|all)$ ]] || err "LOG_SYSLOG harus off, events, atau all"
+  for v in MSG_EMOJI MSG_HOST ALLOW_INSECURE_HTTP DISABLED_PUSH; do [[ "${!v:-0}" =~ ^[01]$ ]] || err "$v harus 0 atau 1"; done
+
+  # 8. layanan yang dimonitor
+  if [[ -n "${TOKEN_PM2:-}${PM2_APP_TOKENS:-}" ]] && ! is_disabled pm2 && [[ -z "$PM2_TARGETS" ]]; then
+    if ! getent passwd "$PM2_USER" >/dev/null; then err "PM2_USER '$PM2_USER' tidak ada di server ini"
+    elif [[ "$PM2_BIN" == */* && ! -x "$PM2_BIN" ]]; then err "PM2_BIN '$PM2_BIN' tidak ada / tidak bisa dijalankan"
+    elif [[ "$PM2_BIN" != */* ]] && ! command -v "$PM2_BIN" >/dev/null; then warn "pm2 tidak ada di PATH root: isi PM2_BIN dengan path lengkap (sudo -u $PM2_USER -i which pm2)"
+    else ok "PM2: user $PM2_USER, $PM2_BIN"; fi
+  fi
+  if [[ -n "${TOKEN_PM2:-}${PM2_APP_TOKENS:-}" ]] && ! is_disabled pm2; then
+    for v in PM2_RESTART_WINDOW_MIN PM2_RESTART_WARN PM2_RESTART_CRIT PM2_MEM_MMR_WARN PM2_MEM_WARN_MB PM2_MEM_CRIT_MB \
+             PM2_CPU_WARN PM2_CPU_RUNS PM2_EL_WARN_MS PM2_EL_CRIT_MS; do isnum "${!v}" || err "$v harus angka bulat"; done
+    (( PM2_RESTART_WARN < PM2_RESTART_CRIT )) 2>/dev/null || err "PM2_RESTART_WARN harus lebih kecil dari PM2_RESTART_CRIT"
+    for t in $PM2_INSTANCES; do [[ "$t" =~ ^[^:]+:[0-9]+$ ]] || err "PM2_INSTANCES '$t' harus berformat namaapp:jumlah atau label/app:jumlah"; done
+    local tl tu th tb
+    while IFS=$'\x1f' read -r tl tu th tb; do
+      [[ -n "$PM2_TARGETS" ]] || break
+      [[ "$tl" =~ ^[A-Za-z0-9_.-]+$ ]] || err "PM2_TARGETS: label '$tl' hanya boleh huruf, angka, - _ ."
+      getent passwd "$tu" >/dev/null || { err "PM2_TARGETS $tl: user '$tu' tidak ada"; continue; }
+      [[ -n "$th" && ! -d "$th" ]] && err "PM2_TARGETS $tl: PM2_HOME '$th' tidak ada"
+      [[ "$tb" == */* && ! -x "$tb" ]] && err "PM2_TARGETS $tl: pm2 '$tb' tidak ada / tidak bisa dijalankan"
+      ok "PM2 target $tl: user $tu${th:+, home $th}, $tb"
+    done < <(pm2_targets)
+    if [[ "$PM2_TARGETS" == *" "* ]]; then
+      for t in $PM2_APP_TOKENS; do [[ "${t%%:*}" == */* ]] || err "PM2_APP_TOKENS '${t%%:*}': ada beberapa PM2, tulis sebagai label/${t%%:*}"; done
+    fi
+    [[ -n "$PM2_HOME_DIR" && ! -d "$PM2_HOME_DIR" ]] && err "PM2_HOME_DIR '$PM2_HOME_DIR' tidak ada"
+  fi
+  if [[ -n "${TOKEN_MYSQL:-}" ]] && ! is_disabled mysql; then
+    if ! command -v mysql >/dev/null && ! command -v mariadb >/dev/null; then err "client mysql/mariadb belum terpasang"; fi
+    if [[ -e "$MYSQL_DEFAULTS_FILE" ]]; then
+      read -r perm owner < <(stat -c '%a %U' "$MYSQL_DEFAULTS_FILE")
+      [[ "$owner" == root && "$perm" =~ ^[46]00$ ]] && ok "MySQL: $MYSQL_DEFAULTS_FILE ($perm $owner)" || err "$MYSQL_DEFAULTS_FILE harus 600 milik root (sekarang $perm $owner)"
+    else warn "MySQL: $MYSQL_DEFAULTS_FILE belum ada, agent akan login sebagai root lewat socket (tidak disarankan)"; fi
+  fi
+  if [[ -n "${TOKEN_REDIS:-}" ]] && ! is_disabled redis; then
+    command -v redis-cli >/dev/null || err "redis-cli belum terpasang (apt install redis-tools)"
+    if [[ -e "$REDIS_PASSWORD_FILE" ]]; then
+      read -r perm owner < <(stat -c '%a %U' "$REDIS_PASSWORD_FILE")
+      [[ "$owner" == root && "$perm" =~ ^[46]00$ ]] || err "$REDIS_PASSWORD_FILE harus 600 milik root (sekarang $perm $owner)"
+    fi
+  fi
+  if [[ -n "${TOKEN_TIME:-}" ]] && ! command -v timedatectl >/dev/null && ! command -v chronyc >/dev/null && ! command -v ntpq >/dev/null; then
+    err "check Time: tidak ada timedatectl/chronyc/ntpq"
+  fi
+  for v in PHP_HEALTH_URL NGINX_URL; do
+    [[ -z "${!v:-}" || "${!v}" =~ ^https?:// ]] || err "$v harus diawali http:// atau https://"
+  done
+
+  # 9. timer systemd
+  if command -v systemctl >/dev/null && [[ -e /etc/systemd/system/kuma-agent.timer ]]; then
+    grep -q '^OnCalendar=' /etc/systemd/system/kuma-agent.timer || warn "timer masih model lama (OnUnitActiveSec): monitor bisa berkedip, pasang ulang dengan install.sh"
+    [[ "$(sc is-enabled kuma-agent.timer 2>/dev/null)" == enabled ]] || warn "kuma-agent.timer belum aktif: systemctl enable --now kuma-agent.timer"
+  fi
+
+  # 10. koneksi ke Kuma (opsional, tidak mengirim heartbeat)
+  if (( online )) && [[ -n "$KUMA_URL" ]]; then
+    local tls=() code cerr
+    [[ -n "$KUMA_CA_FILE" ]] && tls+=(--cacert "$KUMA_CA_FILE")
+    cerr=$(mktemp)
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 -m 10 "${tls[@]}" "${KUMA_URL%/}/" 2>"$cerr")
+    if [[ "$code" =~ ^[23] ]]; then ok "Kuma bisa dihubungi (HTTP $code$([[ "$KUMA_URL" == https://* ]] && echo ', sertifikat valid'))"
+    else err "Kuma tidak bisa dihubungi: HTTP ${code:-000} $(tr -d '\n' < "$cerr")"; fi
+    rm -f "$cerr"
+  fi
+
+  echo
+  echo "Hasil: $E error, $W peringatan"
+  (( E == 0 ))
+}
+
+# ---------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------
 command -v jq >/dev/null || { echo "jq wajib terinstall" >&2; exit 1; }
@@ -873,10 +1342,35 @@ case "${1:-}" in
   security)      cmd_security; exit $? ;;
   ack)           shift; cmd_ack "$*"; exit $? ;;
   quarantine)    shift; cmd_quarantine "$*"; exit $? ;;
+  check-config|validate) shift; cmd_check_config "$@"; exit $? ;;
+  status)        cmd_status; exit $? ;;
   -V|--version)  echo "kuma-agent $AGENT_VERSION"; exit 0 ;;
 esac
 
 : "${KUMA_URL:?KUMA_URL belum diisi di $CONF}"
+
+# satu run pada satu waktu: run manual dan run timer tidak boleh bertabrakan
+if [[ "$DRY_RUN" != 1 ]]; then
+  exec 7>"$STATE_DIR/run.lock"
+  if ! flock -n 7; then
+    n=$(( $(cat "$STATE_DIR/overlap_count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE_DIR/overlap_count"
+    echo "Run sebelumnya masih berjalan, run ini dilewati (${n}x berturut-turut)" >&2
+    (( n == 3 )) && event agent_overlap warning "Run kuma-agent bertumpuk 3x berturut-turut: ada proses yang macet"
+    exit 0
+  fi
+  rm -f "$STATE_DIR/overlap_count"
+  # sisa folder run yang tertinggal (mis. agent dibunuh paksa)
+  find "$STATE_DIR" -maxdepth 1 -type d -name 'run.*' ! -name "run.$RUN_ID" -mmin +10 -exec rm -rf {} + 2>/dev/null
+fi
+
+# sebar waktu kirim antar-VM supaya Kuma tidak menerima semua push di detik yang sama.
+# Jeda tetap per host (dari hostname), jadi jarak antar-push tetap 60 detik.
+SPREAD_SLEPT=0
+if [[ "$DRY_RUN" != 1 && -n "${INVOCATION_ID:-}" && "$PUSH_SPREAD_SEC" =~ ^[0-9]+$ && "$PUSH_SPREAD_SEC" -gt 0 ]]; then
+  SPREAD_SLEPT=$(( $(printf '%s' "$HOST" | cksum | cut -d' ' -f1) % (PUSH_SPREAD_SEC + 1) ))
+  sleep "$SPREAD_SLEPT"
+fi
+
 preflight
 
 declare -A TOK=([cpu]=TOKEN_CPU [ram]=TOKEN_RAM [swap]=TOKEN_SWAP [disk]=TOKEN_DISK [load]=TOKEN_LOAD
@@ -894,7 +1388,7 @@ if [[ "$MONITOR_MODE" == compact ]]; then
   [[ "$DRY_RUN" == 1 ]] && QUIET_DETAIL=1
 fi
 
-pids=(); run_security=0
+run_security=0
 for c in "${checks[@]}"; do
   [[ -z "${TOK[$c]:-}" ]] && { echo "check tidak dikenal: $c" >&2; continue; }
   var="${TOK[$c]}"
@@ -910,11 +1404,12 @@ for c in "${checks[@]}"; do
     fi
   fi
   [[ $c == security ]] && { run_security=1; continue; }
-  if [[ "$DRY_RUN" == 1 ]]; then "check_$c"; else "check_$c" & pids+=($!); fi
+  start_check "$c"
+  [[ "$DRY_RUN" == 1 ]] && wait_checks     # DRY_RUN: berurutan supaya output rapi
 done
-for p in "${pids[@]}"; do wait "$p"; done
+wait_checks
 # security terakhir: memverifikasi log setelah semua check selesai menulis
-[[ "${run_security:-0}" == 1 ]] && check_security
+if [[ "${run_security:-0}" == 1 ]]; then start_check security; wait_checks; fi
 
 if [[ "$MONITOR_MODE" == compact ]]; then
   QUIET_DETAIL=0
@@ -922,4 +1417,5 @@ if [[ "$MONITOR_MODE" == compact ]]; then
   push_group service  "$TOKEN_SERVICE"        "$GROUP_SERVICE"  0
   push_group security "$TOKEN_SECURITY_GROUP" "$GROUP_SECURITY" 0
 fi
+write_run_summary
 exit 0

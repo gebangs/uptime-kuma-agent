@@ -1,4 +1,4 @@
-# Panduan Penggunaan Kuma Agent 2.5
+# Panduan Penggunaan Kuma Agent 2.8
 
 Panduan langkah demi langkah dari pemasangan sampai audit. Untuk detail teknis dan pemetaan kontrol ISO/IEC 27001:2022, lihat `README.md`.
 
@@ -8,6 +8,7 @@ Daftar isi:
 2. Instalasi di VM
 3. Mengisi konfigurasi
 4. Uji coba
+4a. Keandalan di production
 5. Pemakaian sehari-hari
 6. Monitor Security: alur review dan ack
 7. Kalau audit log rusak (karantina)
@@ -478,6 +479,88 @@ PHP_HEALTH_EXPECT="ok"
 NGINX_URL="http://127.0.0.1/"
 ```
 
+### PM2 (aplikasi Node.js, misalnya payment gateway)
+
+Untuk aplikasi pembayaran, "proses sedang `online`" saja tidak cukup. Check PM2 memeriksa hal-hal yang biasanya baru ketahuan saat transaksi sudah gagal:
+
+| Kondisi | Status di Kuma |
+|---|---|
+| Ada instance `errored` / `stopped`, termasuk **satu instance dari cluster** | 🔴 DOWN |
+| Jumlah instance online kurang dari `PM2_INSTANCES` (mis. `payment-api:4`) | 🔴 DOWN |
+| **Crash loop**: ≥ `PM2_RESTART_CRIT` (5) restart per instance dalam 15 menit, walau statusnya tetap `online` | 🔴 DOWN |
+| ≥ `PM2_RESTART_WARN` (2) restart per instance dalam 15 menit | ⚠️ |
+| Memori ≥ 85% dari `max_memory_restart` (PM2 akan me-restart paksa, transaksi yang sedang berjalan bisa putus) | ⚠️ |
+| Event loop lag p95 ≥ 100 ms (⚠️) / ≥ 1000 ms (🔴): aplikasi hidup tapi lambat merespons | ⚠️ / 🔴 |
+| CPU ≥ 90% selama 3 menit berturut-turut | ⚠️ |
+| PM2 tidak akan hidup lagi setelah reboot (`pm2 startup` belum dijalankan) | ⚠️ |
+| Ada app yang belum di-`pm2 save` (hilang setelah reboot) | ⚠️ |
+| PM2 di memori berbeda versi dengan yang terpasang | ⚠️ |
+| Daemon PM2 mati / tidak merespons | 🔴 DOWN |
+
+`pm2 reload` saat deploy (1 restart per instance) **tidak** dianggap masalah, karena restart dihitung per instance.
+
+**Contoh config untuk payment gateway:**
+
+```bash
+PM2_USER="deploy"
+PM2_BIN="/home/deploy/.nvm/versions/node/v20.11.0/bin/pm2"
+PM2_APPS="payment-api webhook-worker"          # wajib ada
+PM2_INSTANCES="payment-api:4"                  # cluster minimal 4 instance
+PM2_APP_TOKENS="payment-api:TOKEN_A webhook-worker:TOKEN_B"   # monitor terpisah per app (disarankan)
+PM2_RESTART_WARN=2
+PM2_RESTART_CRIT=5
+PM2_MEM_MMR_WARN=85
+PM2_EL_WARN_MS=100
+PM2_EL_CRIT_MS=1000
+```
+
+Untuk payment gateway, **buat monitor terpisah per app** lewat `PM2_APP_TOKENS`. Dengan begitu, masalah di `webhook-worker` tidak menutupi masalah baru di `payment-api`, dan setiap app punya riwayat uptime sendiri. Contoh pesan:
+
+```
+✅ payment-api 4/4 cluster, mem 1200MB, cpu 5%, el 4.2ms, up 2j, restart 0x/15m
+🔴 payment-api 3/4 cluster, ... | errored:1; instance online 3 dari minimal 4
+```
+
+**Beberapa PM2 di satu server.** Misalnya payment API di user `deploy`, aplikasi lain di user `webapp`, atau dua PM2 dengan `PM2_HOME` berbeda. Daftarkan semuanya di `PM2_TARGETS`:
+
+```bash
+# format: label=user[:pm2_home[:path_pm2]]   (pisah spasi; bagian kosong = bawaan)
+PM2_TARGETS="pay=deploy:/srv/pay/.pm2:/home/deploy/.nvm/versions/node/v20.11.0/bin/pm2 web=webapp"
+PM2_INSTANCES="pay/payment-api:4"
+PM2_APP_TOKENS="pay/payment-api:TOKEN_A web/worker:TOKEN_B"
+```
+
+| Bagian | Isi | Kalau dikosongkan |
+|---|---|---|
+| `label` | Nama pendek, tampil di pesan (`pay/payment-api`) | Nama user |
+| `user` | User Linux pemilik PM2 tersebut | Wajib diisi |
+| `pm2_home` | Folder PM2_HOME | `~/.pm2` milik user itu |
+| `path_pm2` | Path `pm2` (penting kalau tiap user memakai versi Node berbeda lewat nvm) | `PM2_BIN` |
+
+Cara kerjanya:
+
+- Setiap PM2 dicek sendiri-sendiri. Kalau satu PM2 mati, PM2 lain tetap dicek, dan monitor ringkasan menulis misalnya `🔴 PM2 (1/2 daemon) ... | web: pm2 tidak merespon`.
+- `pm2 startup` dan `pm2 save` dicek per PM2 (`pm2-deploy.service`, `pm2-webapp.service`).
+- Di `PM2_APP_TOKENS`, **label wajib ditulis** (`pay/payment-api`), karena nama app bisa sama di dua PM2. Kalau label tidak ditulis, `check-config` memberi ERROR dan monitornya DOWN dengan pesan jelas, supaya monitor tidak diam-diam pindah ke app lain yang namanya sama.
+- `PM2_APPS`, `PM2_IGNORE`, dan `PM2_INSTANCES` boleh memakai `label/app` (satu PM2 saja) atau `app` (semua PM2).
+- Kalau `PM2_TARGETS` kosong, yang dipantau hanya satu PM2 dari `PM2_USER`/`PM2_HOME_DIR`/`PM2_BIN`, sama seperti versi sebelumnya.
+
+**Supaya pemantauan PM2 lengkap:**
+
+1. **PM2 hidup lagi setelah reboot.** Jalankan sekali sebagai user PM2:
+   ```bash
+   pm2 startup systemd      # ikuti perintah sudo yang ditampilkan
+   pm2 save                 # ulangi setiap kali menambah/menghapus app
+   ```
+2. **Batas memori.** Set `max_memory_restart` di `ecosystem.config.js`, supaya agent bisa memperingatkan sebelum PM2 me-restart paksa:
+   ```js
+   module.exports = { apps: [{ name: "payment-api", script: "dist/server.js",
+     exec_mode: "cluster", instances: 4, max_memory_restart: "512M" }] }
+   ```
+3. **Event loop lag.** Nilainya diambil dari metrik PM2 (`pm2 show payment-api` → bagian *Code metrics*: *Event Loop Latency p95*). PM2 versi baru biasanya sudah menyediakannya. Kalau tidak ada, check ini dilewati tanpa error.
+
+Semua setting PM2 diperiksa oleh `sudo kuma-agent.sh check-config`.
+
 ### MySQL / MariaDB
 
 Agent memeriksa MySQL dengan **user khusus monitoring** yang hak aksesnya sekecil mungkin. Jangan pakai user `root` atau user aplikasi (prinsip least privilege, A.8.2).
@@ -624,7 +707,25 @@ Server yang tidak memakai Nginx, PHP, atau PM2: kosongkan token check tersebut (
 
 ## 4. Uji coba
 
-Jalankan tiga langkah berikut secara berurutan.
+**a0. Validasi config dan uji koneksi ke Kuma.** Perintah ini tidak mengirim heartbeat apa pun:
+
+```bash
+sudo kuma-agent.sh check-config --online
+```
+
+Perintah ini memeriksa:
+
+- program pendukung dan izin file,
+- salah ketik nama setting,
+- format URL dan token,
+- **token yang dipakai dua monitor** (penyebab monitor berkedip atau salah tempat),
+- ambang batas terbalik (WARN ≥ CRIT),
+- user/path PM2 dan file password MySQL/Redis,
+- koneksi HTTPS ke Kuma.
+
+Perbaiki semua `ERROR` sebelum lanjut. `install.sh` juga menjalankannya otomatis.
+
+Jalankan langkah berikut secara berurutan.
 
 **a. Uji tanpa mengirim apa pun.** Mode ini juga tidak menulis audit log.
 
@@ -664,6 +765,103 @@ sudo kuma-agent.sh ack "Konfigurasi awal kuma-agent, token Kuma diisi, tiket CHG
 
 Dalam ±1 menit semua monitor akan hijau.
 
+## 4a. Keandalan di production
+
+Agent dirancang supaya **satu masalah tidak menjatuhkan monitoring lain**, dan supaya setiap kegagalan terlihat jelas di Kuma, bukan hanya berupa "No heartbeat".
+
+| Kejadian | Yang dilakukan agent | Yang terlihat di Kuma |
+|---|---|---|
+| Satu check macet (mis. `pm2` hang, MySQL tidak menjawab, D-Bus macet) | Check dihentikan setelah `CHECK_TIMEOUT` detik (bawaan 25), beserta semua proses turunannya. Check lain tetap jalan. | Monitor itu 🔴 `check pm2 tidak selesai dalam 25 detik dan dihentikan`; monitor lain normal |
+| Satu check crash / error script | Error ditangkap, check lain tetap jalan | Monitor itu 🔴 `check ram gagal dijalankan (exit 1): <pesan error>` |
+| `systemctl` / `timedatectl` macet | Setiap pemanggilan dibatasi `CMD_TIMEOUT` detik (bawaan 10) | Check terkait 🔴 dengan pesan jelas, bukan menggantung |
+| Run sebelumnya belum selesai | Run baru dilewati (kunci `flock`). Kalau bertumpuk 3x berturut-turut, dicatat sebagai event | Tidak ada push ganda atau status saling timpa |
+| Config salah sintaks (mis. tanda kutip tidak ditutup) | Config **tidak dibaca sama sekali**, agent berhenti dengan pesan baris yang salah | Semua monitor "No heartbeat", lalu `journalctl -u kuma-agent` menunjukkan baris yang salah |
+| Disk penuh, audit log tidak bisa ditulis | Push ke Kuma tetap jalan. Hash log tidak dimajukan, jadi tidak ada alarm manipulasi palsu setelah disk lega | Monitor Security 🔴 `audit log GAGAL ditulis sejak ...` |
+| Kuma lambat / tidak bisa dihubungi | Setiap push maksimal ±18 detik (timeout 8 detik, 1x ulang), lalu dicatat `push_failed` | Monitor "No heartbeat" sampai Kuma pulih |
+| Agent dibunuh paksa / VM restart di tengah run | Sisa file run dibersihkan otomatis di run berikutnya | Tidak ada efek |
+| Banyak VM mengirim bersamaan | Setiap VM menunda 0–`PUSH_SPREAD_SEC` detik (bawaan 10), tetap per hostname | Beban Kuma tersebar, jarak antar-heartbeat tetap 60 detik |
+
+**Batas resource** (di `kuma-agent.service`), supaya agent tidak pernah mengganggu aplikasi di server:
+
+| Batas | Nilai |
+|---|---|
+| CPU | maksimal 25% satu core (`CPUQuota=25%`) |
+| Memori | maksimal 256 MB (`MemoryMax=256M`) |
+| Jumlah proses/thread | maksimal 128 (`TasksMax=128`) |
+| Prioritas I/O | terendah (`IOSchedulingClass=idle`), plus `Nice=10` |
+| Waktu run | maksimal 55 detik (`TimeoutStartSec=55`) |
+
+**Setting keandalan** di `/etc/kuma-agent/kuma-agent.conf` (otomatis ditambahkan saat upgrade):
+
+```bash
+CHECK_TIMEOUT=25      # 5-35 detik
+PUSH_SPREAD_SEC=10    # 0-15 detik; CHECK_TIMEOUT + PUSH_SPREAD_SEC maksimal 40
+CMD_TIMEOUT=10        # batas waktu systemctl / timedatectl
+```
+
+### Memeriksa kesehatan agent
+
+```bash
+sudo kuma-agent.sh status
+```
+
+```
+kuma-agent 2.6.0 — host stg-digit-db — mode detail
+Timer      : active, run berikutnya Thu 2026-12-03 19:01:00 WIB
+Run terakhir: 2026-12-03T19:00:07+07:00 (21 detik lalu), durasi 4 detik (termasuk jeda sebar 3 detik)
+
+  cpu        up    info      OK CPU 12.0% (iowait 0.2%, steal 0.0%, 4 core)
+  mysql      up    info      OK MySQL mysql active, koneksi 23/151, ...
+  pm2        down  critical  CRITICAL check pm2 tidak selesai dalam 25 detik dan dihentikan (proses macet?)
+  ...
+
+MASALAH  check dihentikan karena macet: pm2
+```
+
+Perintah ini keluar dengan kode 1 kalau agent bermasalah: run terakhir lebih dari 3 menit lalu, ada check macet, run bertumpuk, atau audit log gagal ditulis. Kode ini bisa dipakai untuk pemeriksaan otomatis lain.
+
+### Monitor berkedip "No heartbeat in the time window"
+
+Kalau di Kuma muncul DOWN "No heartbeat in the time window" lalu UP **di detik yang sama**, agent sebenarnya mengirim, hanya beberapa detik lebih lambat dari batas Kuma. Penyebabnya hampir selalu **Heartbeat Interval 60 detik**, sama persis dengan jarak kiriman agent, tanpa retry.
+
+Aturannya: **Heartbeat Interval minimal 90 detik dan Retries minimal 1** untuk setiap monitor push. Dengan itu, kiriman yang telat sampai 30 detik tidak dianggap gangguan. Kalau VM benar-benar mati, DOWN tetap muncul dalam ±2,5 menit.
+
+`fleet/kuma-doctor.py` memeriksa dan memperbaiki semua monitor sekaligus, dari komputer admin (Python 3 bawaan, tanpa `pip install`):
+
+```bash
+cd kuma-agent/fleet
+python3 kuma-doctor.py --url https://kuma.domain.com                                  # laporan saja
+python3 kuma-doctor.py --url https://kuma.domain.com --fix --ticket CHG-1234          # interval 90 + retries 1
+python3 kuma-doctor.py --url https://kuma.domain.com --fix --rename --ticket CHG-1234 # + ganti nama sesuai VM pengirim
+```
+
+Yang diperiksa untuk setiap monitor push:
+
+| Temuan | Arti | Diperbaiki `--fix`? |
+|---|---|---|
+| `interval 60s terlalu ketat` | Kiriman telat 1 detik langsung DOWN | Ya, jadi 90 detik (atur dengan `--interval`) |
+| `retries 0` | Tidak ada toleransi satu kali terlambat | Ya, jadi 1 |
+| `Nx DOWN palsu 'No heartbeat'` | Riwayat kedipan karena kiriman telat beberapa detik | Hilang sendiri setelah interval diperbaiki |
+| `Nx tidak ada kiriman` | Gangguan sungguhan: VM/agent mati, atau token salah | Tidak, perlu dicek manual |
+| `TOKEN DIPAKAI >1 VM` | Dua VM mengirim ke monitor yang sama, status saling timpa | Tidak. Buat monitor terpisah untuk tiap VM, isi token barunya di config VM yang bersangkutan |
+| `nama 'vm-prod-01' tapi data dari VM 'stg-digit-app'` | Nama monitor tidak sesuai VM pengirim | Ya, dengan `--rename` |
+
+Pengamanannya sama dengan `tag-sync.py`: wajib HTTPS, password diketik dan tidak disimpan, 2FA ditanyakan, perubahan butuh `--fix --ticket` dan konfirmasi "ya", serta dicatat di `fleet/logs/kuma-doctor-YYYYMM.jsonl`.
+
+Jalankan `kuma-doctor.py` (tanpa `--fix`) setelah menambah VM atau monitor baru, dan sebulan sekali bersama rutinitas audit di bagian 8.
+
+### Kompatibilitas
+
+| Ubuntu | Status | Catatan |
+|---|---|---|
+| 24.04 | Didukung | |
+| 22.04 | Didukung | |
+| 20.04 | Didukung | |
+| 18.04 | Didukung | systemd 237: status sinkron waktu dibaca dari `timedatectl status`. Dengan `systemd-timesyncd`, offset waktu tidak tersedia (tampil `?ms`). Pasang `chrony` kalau butuh nilai offset. jq 1.5 didukung. |
+| 16.04 atau lebih lama | Tidak didukung | bash 4.3 dan systemd 229 terlalu lama; sudah lama tidak menerima update keamanan |
+
+Sinkronisasi waktu dibaca berurutan dari `timedatectl` → `chronyc` → `ntpq` (ntpd), tergantung yang terpasang.
+
 ## 5. Pemakaian sehari-hari
 
 Di hari biasa tidak ada yang perlu dikerjakan. Agent berjalan sendiri tiap menit. Kalau ada notifikasi masuk:
@@ -674,7 +872,11 @@ Di hari biasa tidak ada yang perlu dikerjakan. Agent berjalan sendiri tiap menit
 | 🔴 Disk | Bersihkan log atau file lama, atau perbesar disk. Cek dengan `df -h` dan `du -sh /var/log/*`. |
 | ⚠️ di pesan (status masih hijau) | Belum darurat. Rencanakan tindakan sebelum mencapai batas CRITICAL. |
 | 🔴 Time | Cek NTP: `timedatectl`, lalu `chronyc tracking` atau `systemctl restart systemd-timesyncd`. |
-| 🔴 PM2 | `pm2 logs <app> --lines 100` untuk melihat penyebab, lalu `pm2 restart <app>`. |
+| 🔴 PM2 `errored` / instance kurang | `pm2 logs <app> --lines 100` untuk melihat penyebab, lalu `pm2 restart <app>`. |
+| 🔴 PM2 `crash loop` | Aplikasi terus crash walau tampak `online`. Cek `pm2 logs <app> --err --lines 200`. Penyebab umum: koneksi DB/Redis gagal, env var hilang setelah deploy, atau port bentrok. Kalau terjadi setelah deploy, rollback dulu. |
+| ⚠️ PM2 memori dekat `max_memory_restart` | Kemungkinan memory leak. Cek tren di grafik Kuma, lalu jadwalkan `pm2 reload <app>` di luar jam sibuk sambil diselidiki. |
+| ⚠️/🔴 PM2 event loop lag | Aplikasi lambat merespons (query lambat, proses sinkron berat). Cek `pm2 monit`, log, dan slow query MySQL. |
+| ⚠️ PM2 startup / belum `pm2 save` | Jalankan `pm2 startup systemd` dan `pm2 save` sebagai user PM2. Tanpa ini, app tidak kembali setelah reboot. |
 | 🔴 PHP | `systemctl status php8.3-fpm`, cek `/var/log/php8.3-fpm.log`. |
 | 🔴 Nginx | `nginx -t` untuk melihat baris config yang salah, `systemctl status nginx`. |
 | 🔴 MySQL tidak bisa konek | `systemctl status mysql`, cek `/var/log/mysql/error.log`, dan pastikan disk tidak penuh. |
@@ -797,6 +999,11 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 
 | Gejala | Penyebab dan solusi |
 |---|---|
+| `check X tidak selesai dalam 25 detik dan dihentikan` | Ada perintah yang macet di check itu. Jalankan `sudo DRY_RUN=1 kuma-agent.sh X` untuk melihat langsung. Untuk PM2: cek `sudo -u <PM2_USER> pm2 list`. Untuk MySQL/Redis: cek koneksi manual. |
+| `check X gagal dijalankan (exit N): ...` | Error di dalam check. Pesan error-nya ikut ditampilkan; detail lengkap di `journalctl -u kuma-agent -n 50`. Kirim pesannya ke tim yang merawat agent. |
+| `Run sebelumnya masih berjalan, run ini dilewati` di journal | Ada run yang macet lebih dari 1 menit. Cek `sudo kuma-agent.sh status` dan `ps aux \| grep kuma-agent`. |
+| `Config rusak (kesalahan sintaks)` | Perbaiki baris yang disebut (biasanya tanda kutip tidak ditutup), lalu `sudo kuma-agent.sh check-config`. |
+| Security 🔴 `audit log GAGAL ditulis` | Disk penuh atau izin `/var/log/kuma-agent` berubah. Cek `df -h /var/log`. Alert hilang sendiri setelah log bisa ditulis lagi. |
 | Semua monitor tidak pernah terisi | Cek `journalctl -u kuma-agent -n 50`. Biasanya `KUMA_URL` salah, sertifikat tidak dipercaya (isi `KUMA_CA_FILE`), atau firewall memblok. |
 | `KUMA_URL harus HTTPS` | Ganti URL ke `https://`. Pakai `ALLOW_INSECURE_HTTP=1` hanya untuk jaringan internal tertutup, dan catat sebagai risiko. |
 | PM2 `tidak merespon` | `PM2_USER` atau `PM2_BIN` salah. Cek dengan `sudo -u deploy -i which pm2`. |
@@ -812,7 +1019,7 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | Security merah: `izin mysql.cnf/redis.pass tidak aman` | `sudo chown root:root <file> && sudo chmod 600 <file>`. |
 | Time selalu DOWN | NTP tidak aktif: `sudo timedatectl set-ntp true`, lalu pasang chrony (`apt install chrony`). |
 | Security DOWN setelah upgrade agent | Normal, config atau versi berubah. Jalankan `security`, lalu `ack` dengan catatan upgrade. |
-| Monitor berkedip DOWN/UP, pesan "No heartbeat in the time window" | Heartbeat Interval di Kuma terlalu ketat. Ubah ke 90 dengan Retries minimal 1. Pastikan timer memakai `OnCalendar` (`systemctl cat kuma-agent.timer`). |
+| Monitor berkedip DOWN/UP, pesan "No heartbeat in the time window" | Heartbeat Interval di Kuma terlalu ketat. Jalankan `fleet/kuma-doctor.py --fix` (bagian 4a) untuk mengubah semua monitor ke interval 90 dan retries 1. Pastikan juga timer memakai `OnCalendar` (`sudo kuma-agent.sh check-config`). |
 | `verify` gagal setelah logrotate diubah | Jangan pakai `copytruncate` di logrotate. Kembalikan ke file bawaan `/etc/logrotate.d/kuma-agent`. |
 
 ## 10. Ringkasan perintah
@@ -823,6 +1030,8 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `sudo kuma-agent.sh [check…]` | Jalankan dan kirim sekarang |
 | `sudo kuma-agent.sh security` | Lihat event keamanan yang belum ditinjau |
 | `sudo kuma-agent.sh ack "catatan"` | Tandai event sudah ditinjau (tercatat di audit log) |
+| `sudo kuma-agent.sh check-config [--online]` | Validasi config (dan uji koneksi ke Kuma), tanpa mengirim heartbeat |
+| `sudo kuma-agent.sh status` | Kesehatan agent: run terakhir, durasi, check macet, status tiap check |
 | `sudo kuma-agent.sh verify` | Cek integritas seluruh audit log |
 | `sudo kuma-agent.sh quarantine "catatan"` | Amankan audit log yang rusak, mulai log baru |
 | `sudo kuma-agent.sh report [hari] [csv]` | Laporan ketersediaan, kapasitas, insiden, dan keamanan |

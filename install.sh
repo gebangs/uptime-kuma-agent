@@ -55,13 +55,20 @@ Periksa, sesuaikan bila perlu, lalu:  sudo kuma-agent.sh ack "Upgrade kuma-agent
 EOF
 fi
 
+echo ">> validasi config"
+if /usr/local/bin/kuma-agent.sh check-config | sed 's/^/   /'; then :; else
+  echo "   Lengkapi/perbaiki config di atas, lalu ulangi: sudo kuma-agent.sh check-config --online"
+fi
+
 cat <<'EOF'
 
 Selesai. Langkah berikut:
   1. Edit config & isi KUMA_URL + token:  nano /etc/kuma-agent/kuma-agent.conf
   2. Tes tanpa kirim:                      DRY_RUN=1 kuma-agent.sh
   3. Tes kirim sekali:                      systemctl start kuma-agent.service
-  4. Lihat log:                             journalctl -u kuma-agent -n 50
+  4. Validasi + uji koneksi:              sudo kuma-agent.sh check-config --online
+  4b. Kesehatan agent:                     sudo kuma-agent.sh status
+  4c. Lihat log:                             journalctl -u kuma-agent -n 50
   5. Cek timer:                             systemctl list-timers kuma-agent.timer
   6. Laporan 30 hari:                       kuma-agent.sh report 30
   7. Verifikasi integritas log:             kuma-agent.sh verify

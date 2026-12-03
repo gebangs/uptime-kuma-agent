@@ -56,7 +56,9 @@ def base_monitor(**kw):
     """Field minimum yang dikirim frontend Kuma 2.x untuk monitor baru."""
     m = {
         "type": "push", "name": "", "parent": None, "description": "",
-        "interval": 60, "retryInterval": 60, "resendInterval": 0, "maxretries": 0,
+        # Agent mengirim tiap 60 detik. Interval 90 + 1x retry memberi kelonggaran untuk
+        # kiriman yang telat beberapa detik (tanpa ini: DOWN/UP "No heartbeat" palsu).
+        "interval": 90, "retryInterval": 60, "resendInterval": 0, "maxretries": 1,
         "upsideDown": False, "active": True,
         "notificationIDList": {},
         "accepted_statuscodes": ["200-299"],
@@ -217,6 +219,8 @@ def main():
         if existing:
             return existing["id"], existing.get("pushToken"), False
         token = gen_token() if mtype == "push" else None
+        if mtype == "push":
+            retries = max(1, retries)      # minimal 1x retry untuk monitor push
         mid = k.add(base_monitor(type=mtype, name=name, parent=parent, maxretries=retries,
                                  pushToken=token, notificationIDList=notif_ids, description=desc))
         for tname, tval in extra_tags:
