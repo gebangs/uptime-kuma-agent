@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =====================================================================
 #  kuma-agent.sh — kirim status VM ke Uptime Kuma (Push monitor)
-#  Check: CPU, RAM, SWAP, DISK(+inode), LOAD, TIME(NTP), PM2, PHP-FPM, NGINX, SECURITY
+#  Check: CPU, RAM, SWAP, DISK(+inode), LOAD, TIME(NTP), PM2, PHP-FPM, NGINX, MYSQL, REDIS, SECURITY
 #
 #  Disesuaikan dengan kontrol ISO/IEC 27001:2022 Annex A:
 #   A.8.15 Logging        audit log JSON (ISO 8601), hash-chain anti manipulasi
@@ -27,7 +27,7 @@ set -uo pipefail
 export LC_ALL=C PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 umask 027
 
-AGENT_VERSION="2.1.0"
+AGENT_VERSION="2.3.0"
 CONF="${KUMA_AGENT_CONF:-/etc/kuma-agent/kuma-agent.conf}"
 STATE_DIR="${KUMA_AGENT_STATE:-/var/lib/kuma-agent}"
 [[ -r "$CONF" ]] || { echo "Config tidak ditemukan: $CONF" >&2; exit 1; }
@@ -44,9 +44,25 @@ KUMA_CA_FILE="${KUMA_CA_FILE:-}"
 TIME_MAX_OFFSET_MS="${TIME_MAX_OFFSET_MS:-1000}"
 TOKEN_TIME="${TOKEN_TIME:-}"
 TOKEN_SECURITY="${TOKEN_SECURITY:-}"
+TOKEN_MYSQL="${TOKEN_MYSQL:-}"; TOKEN_REDIS="${TOKEN_REDIS:-}"
+MYSQL_UNIT="${MYSQL_UNIT:-}"; MYSQL_DEFAULTS_FILE="${MYSQL_DEFAULTS_FILE:-/etc/kuma-agent/mysql.cnf}"
+MYSQL_CONN_WARN="${MYSQL_CONN_WARN:-80}"; MYSQL_CONN_CRIT="${MYSQL_CONN_CRIT:-95}"
+MYSQL_REPL_LAG_WARN="${MYSQL_REPL_LAG_WARN:-60}"; MYSQL_REPL_LAG_CRIT="${MYSQL_REPL_LAG_CRIT:-300}"
+MYSQL_ABORTED_WARN="${MYSQL_ABORTED_WARN:-10}"
+REDIS_UNIT="${REDIS_UNIT:-}"; REDIS_HOST="${REDIS_HOST:-127.0.0.1}"; REDIS_PORT="${REDIS_PORT:-6379}"
+REDIS_USER="${REDIS_USER:-}"; REDIS_PASSWORD_FILE="${REDIS_PASSWORD_FILE:-/etc/kuma-agent/redis.pass}"; REDIS_TLS="${REDIS_TLS:-0}"
+REDIS_MEM_WARN="${REDIS_MEM_WARN:-80}"; REDIS_MEM_CRIT="${REDIS_MEM_CRIT:-95}"
 SECURITY_EVENTS="${SECURITY_EVENTS:-security config_changed log_integrity}"
+DISABLED_CHECKS="${DISABLED_CHECKS:-}"
+DISABLED_PUSH="${DISABLED_PUSH:-0}"
+MONITOR_MODE="${MONITOR_MODE:-detail}"     # detail | compact
+TOKEN_RESOURCE="${TOKEN_RESOURCE:-}"; TOKEN_SERVICE="${TOKEN_SERVICE:-}"
+GROUP_RESOURCE="${GROUP_RESOURCE:-cpu ram swap disk load}"
+GROUP_SERVICE="${GROUP_SERVICE:-pm2 php nginx}"
+GROUP_SECURITY="${GROUP_SECURITY:-security time}"
 mkdir -p "$STATE_DIR" 2>/dev/null || STATE_DIR="/tmp/kuma-agent"; mkdir -p "$STATE_DIR"
 RUN_ID="$(date +%s)-$$"
+RUN_DIR="$STATE_DIR/run.$RUN_ID"; mkdir -p "$RUN_DIR"; trap 'rm -rf "$RUN_DIR"' EXIT
 
 # ---------------------------------------------------------------------
 # AUDIT LOG (A.8.15) — JSON per baris, timestamp ISO 8601 + zona waktu,
@@ -141,6 +157,7 @@ push() { # push TOKEN up|down "OK|WARNING|CRITICAL pesan" [nilai]
   local token="$1" status="$2" raw="$3" ping="${4:-}" msg sev=info
   local check="${CHECK:-unknown}"
   case "$raw" in WARNING\ *) sev=warning;; CRITICAL\ *) sev=critical;; esac
+  local audit_status="$status"; [[ "${PUSH_DISABLED:-0}" == 1 ]] && audit_status=disabled
   [[ "$status" == down ]] && sev=critical
   msg="$raw"
   if [[ "${MSG_EMOJI:-1}" == 1 ]]; then
@@ -148,23 +165,32 @@ push() { # push TOKEN up|down "OK|WARNING|CRITICAL pesan" [nilai]
       OK\ *)       msg="✅ ${msg#OK }";;
       WARNING\ *)  msg="⚠️ ${msg#WARNING }";;
       CRITICAL\ *) msg="🔴 ${msg#CRITICAL }";;
+      DISABLED\ *) msg="⏸️ ${msg#DISABLED }";;
     esac
+  else msg="${msg/#DISABLED /NONAKTIF }"
   fi
   [[ "${MSG_HOST:-1}" == 1 ]] && msg="[$HOST] $msg"
 
   # deteksi perubahan status -> event insiden / pemulihan (A.5.25)
   local sf="$STATE_DIR/last_${check//[^a-zA-Z0-9_-]/_}" prev change=""
   prev=$(cat "$sf" 2>/dev/null || true)
-  if [[ -n "$prev" && "$prev" != "$status" ]]; then
+  if [[ "$audit_status" == disabled ]]; then
+    [[ "$prev" != disabled && -n "$prev" ]] && change="$prev->disabled"
+  elif [[ -n "$prev" && "$prev" != disabled && "$prev" != "$status" ]]; then
     change="$prev->$status"
     if [[ $status == down ]]; then event incident_open critical "$check DOWN: $raw" "$(jq -nc --arg c "$check" '{check:$c}')"
     else event incident_close info "$check pulih: $raw" "$(jq -nc --arg c "$check" '{check:$c}')"; fi
   fi
-  [[ "$DRY_RUN" != 1 ]] && printf '%s\n' "$status" > "$sf"
+  [[ "$DRY_RUN" != 1 ]] && printf '%s\n' "$audit_status" > "$sf"
+
+  # hasil untuk mode compact (check nonaktif tidak ikut dihitung di group)
+  [[ "$audit_status" != disabled ]] && printf '%s\x1f%s\x1f%s\x1f%s\n' "$status" "$sev" "$ping" "$raw" > "$RUN_DIR/$check"
 
   local result=skipped
-  if [[ "$DRY_RUN" == 1 ]]; then
-    printf '%-4s %-8s ping=%-6s %s\n' "$status" "$sev" "${ping:--}" "$msg"; return 0
+  if [[ "$DRY_RUN" == 1 && "${QUIET_DETAIL:-0}" == 1 ]]; then
+    return 0
+  elif [[ "$DRY_RUN" == 1 ]]; then
+    printf '%-4s %-8s ping=%-6s %s\n' "${audit_status/disabled/off}" "$sev" "${ping:--}" "$msg"; return 0
   elif [[ -n "$token" ]]; then
     local args=(--data-urlencode "status=$status" --data-urlencode "msg=${msg:0:250}")
     [[ -n "$ping" ]] && args+=(--data-urlencode "ping=$ping")
@@ -181,7 +207,7 @@ push() { # push TOKEN up|down "OK|WARNING|CRITICAL pesan" [nilai]
   fi
 
   if [[ "$LOG_SYSLOG" == all ]]; then logger -t kuma-agent "check=$check status=$status severity=$sev $raw" 2>/dev/null || true; fi
-  audit "$(jq -nc --arg c "$check" --arg st "$status" --arg sv "$sev" --arg v "$ping" \
+  audit "$(jq -nc --arg c "$check" --arg st "$audit_status" --arg sv "$sev" --arg v "$ping" \
            --arg m "$raw" --arg ch "$change" --arg r "$result" \
     '{type:"check", check:$c, status:$st, severity:$sv,
       value:(if $v=="" then null else ($v|tonumber? // $v) end),
@@ -298,7 +324,7 @@ pm2_jlist() {
 
 check_pm2() {
   local CHECK=pm2
-  [[ -z "$TOKEN_PM2" && -z "$PM2_APP_TOKENS" && "$DRY_RUN" != 1 ]] && return
+  [[ -z "$TOKEN_PM2" && -z "$PM2_APP_TOKENS" && "$DRY_RUN" != 1 && "${COMPACT_CHECKS:-}" != *" pm2 "* ]] && return
   command -v jq >/dev/null || { push "$TOKEN_PM2" down "jq belum terinstall"; return; }
   local json; json=$(pm2_jlist)
   if ! jq -e 'type=="array"' <<<"$json" >/dev/null 2>&1; then
@@ -416,6 +442,150 @@ check_nginx() {
 }
 
 # ---------------------------------------------------------------------
+# MYSQL / MARIADB
+# Kredensial di file terpisah (MYSQL_DEFAULTS_FILE, mode 600) dengan user
+# monitoring berhak minimum (PROCESS, REPLICATION CLIENT) — A.8.2 / A.5.17
+# ---------------------------------------------------------------------
+ms_now() { date +%s%N | cut -c1-13; }
+join_list() { local IFS='|'; local out="$*"; printf '%s' "${out//|/, }"; }
+
+check_mysql() {
+  local CHECK=mysql
+  local unit="$MYSQL_UNIT" u client bad=() info=() warn=0
+  if [[ -z "$unit" ]]; then for u in mysql mariadb mysqld; do unit_exists "$u" && { unit=$u; break; }; done; fi
+  if [[ -z "$unit" ]]; then push "$TOKEN_MYSQL" down "CRITICAL service mysql/mariadb tidak ditemukan (isi MYSQL_UNIT, atau \"none\" untuk MySQL di Docker/remote)"; return; fi
+  if [[ "$unit" != none ]] && ! systemctl is-active --quiet "$unit"; then
+    push "$TOKEN_MYSQL" down "CRITICAL service $unit $(systemctl is-active "$unit" 2>/dev/null)"; return
+  fi
+  client=$(command -v mysql || command -v mariadb)
+  [[ -z "$client" ]] && { push "$TOKEN_MYSQL" down "CRITICAL client mysql/mariadb tidak terinstall"; return; }
+
+  local opts=()
+  [[ -r "$MYSQL_DEFAULTS_FILE" ]] && opts=(--defaults-extra-file="$MYSQL_DEFAULTS_FILE")
+  opts+=(--connect-timeout=5 -N -B)
+  local t0 out rc ms
+  t0=$(ms_now)
+  out=$(timeout 15 "$client" "${opts[@]}" -e "SHOW GLOBAL STATUS WHERE Variable_name IN
+          ('Threads_connected','Threads_running','Uptime','Slow_queries','Aborted_connects');
+        SHOW GLOBAL VARIABLES WHERE Variable_name IN ('max_connections','read_only','version');" 2>&1)
+  rc=$?; ms=$(( $(ms_now) - t0 ))
+  if [[ $rc -ne 0 ]]; then
+    push "$TOKEN_MYSQL" down "CRITICAL MySQL tidak bisa konek/query: $(head -1 <<<"$out" | cut -c1-150)"; return
+  fi
+  declare -A v=(); local k val
+  while IFS=$'\t' read -r k val; do [[ -n "$k" ]] && v[$k]="$val"; done <<<"$out"
+
+  # pemakaian koneksi
+  local conn="${v[Threads_connected]:-0}" maxc="${v[max_connections]:-0}" cp lv
+  cp=$(pct "$conn" "$maxc")
+  lv=$(level "$cp" "$MYSQL_CONN_WARN" "$MYSQL_CONN_CRIT")
+  case "$lv" in down*) bad+=("koneksi ${conn}/${maxc} (${cp}%)");;
+                up\|WARN*) warn=1; info+=("koneksi ${conn}/${maxc} (${cp}%)!");;
+                *) info+=("koneksi ${conn}/${maxc}");; esac
+  info+=("running ${v[Threads_running]:-?}")
+
+  # slow query & gagal login sejak run sebelumnya
+  local sf="$STATE_DIR/mysql_counters" ps pa ds da
+  [[ -f "$sf" ]] && read -r ps pa < "$sf"
+  ds=$(( ${v[Slow_queries]:-0} - ${ps:-${v[Slow_queries]:-0}} )); da=$(( ${v[Aborted_connects]:-0} - ${pa:-${v[Aborted_connects]:-0}} ))
+  (( ds < 0 )) && ds=0; (( da < 0 )) && da=0
+  [[ "$DRY_RUN" != 1 ]] && echo "${v[Slow_queries]:-0} ${v[Aborted_connects]:-0}" > "$sf"
+  (( ds > 0 )) && info+=("+$ds slow query")
+  if (( da >= MYSQL_ABORTED_WARN )); then warn=1; info+=("+$da koneksi gagal/ditolak!"); fi
+
+  # replikasi (hanya bila server ini replica)
+  local repl
+  repl=$(timeout 10 "$client" "${opts[@]}" -e 'SHOW REPLICA STATUS\G' 2>/dev/null) \
+    || repl=$(timeout 10 "$client" "${opts[@]}" -e 'SHOW SLAVE STATUS\G' 2>/dev/null)
+  if grep -qE '(Slave|Replica)_IO_Running' <<<"$repl"; then
+    local io sq lag
+    io=$(awk -F': ' '/(Slave|Replica)_IO_Running:/{print $2; exit}' <<<"$repl")
+    sq=$(awk -F': ' '/(Slave|Replica)_SQL_Running:/{print $2; exit}' <<<"$repl")
+    lag=$(awk -F': ' '/Seconds_Behind_(Master|Source):/{print $2; exit}' <<<"$repl")
+    if [[ "$io" != Yes || "$sq" != Yes ]]; then bad+=("replikasi berhenti (IO=$io SQL=$sq)")
+    elif [[ "$lag" == NULL || -z "$lag" ]]; then bad+=("lag replikasi tidak diketahui")
+    elif (( lag >= MYSQL_REPL_LAG_CRIT )); then bad+=("lag replikasi ${lag}s")
+    elif (( lag >= MYSQL_REPL_LAG_WARN )); then warn=1; info+=("lag ${lag}s!")
+    else info+=("replica lag ${lag}s"); fi
+  fi
+
+  local up_d=$(( ${v[Uptime]:-0} / 86400 )) label="$unit active"
+  [[ "$unit" == none ]] && label="(docker/remote) terhubung"
+  info+=("query ${ms}ms" "up ${up_d}d" "${v[version]:-}")
+  [[ "${v[read_only]:-OFF}" == ON ]] && info+=("read_only")
+  if [[ ${#bad[@]} -gt 0 ]]; then push "$TOKEN_MYSQL" down "CRITICAL MySQL: $(join_list "${bad[@]}") | $(join_list "${info[@]}")" "$ms"
+  elif [[ $warn == 1 ]]; then push "$TOKEN_MYSQL" up "WARNING MySQL $label, $(join_list "${info[@]}")" "$ms"
+  else push "$TOKEN_MYSQL" up "OK MySQL $label, $(join_list "${info[@]}")" "$ms"; fi
+}
+
+# ---------------------------------------------------------------------
+# REDIS
+# Password dibaca dari file (REDIS_PASSWORD_FILE, mode 600) dan dikirim lewat
+# env REDISCLI_AUTH, tidak terlihat di daftar proses (A.5.17)
+# ---------------------------------------------------------------------
+check_redis() {
+  local CHECK=redis
+  local unit="$REDIS_UNIT" u bad=() info=() warn=0
+  if [[ -z "$unit" ]]; then for u in redis-server redis valkey-server valkey; do unit_exists "$u" && { unit=$u; break; }; done; fi
+  if [[ -z "$unit" ]]; then push "$TOKEN_REDIS" down "CRITICAL service redis tidak ditemukan (isi REDIS_UNIT, atau \"none\" untuk Redis di Docker/remote)"; return; fi
+  if [[ "$unit" != none ]] && ! systemctl is-active --quiet "$unit"; then
+    push "$TOKEN_REDIS" down "CRITICAL service $unit $(systemctl is-active "$unit" 2>/dev/null)"; return
+  fi
+  command -v redis-cli >/dev/null || { push "$TOKEN_REDIS" down "CRITICAL redis-cli tidak terinstall"; return; }
+
+  local args=(-h "$REDIS_HOST" -p "$REDIS_PORT" --no-auth-warning)
+  [[ -n "$REDIS_USER" ]] && args+=(--user "$REDIS_USER")
+  [[ "$REDIS_TLS" == 1 ]] && args+=(--tls)
+  local auth=""; [[ -r "$REDIS_PASSWORD_FILE" ]] && auth=$(head -1 "$REDIS_PASSWORD_FILE")
+  local t0 pong ms inf
+  t0=$(ms_now)
+  pong=$(REDISCLI_AUTH="$auth" timeout 5 redis-cli "${args[@]}" PING 2>&1 | tr -d '\r')
+  ms=$(( $(ms_now) - t0 ))
+  if [[ "$pong" != PONG ]]; then push "$TOKEN_REDIS" down "CRITICAL Redis PING gagal ($REDIS_HOST:$REDIS_PORT): $(head -1 <<<"$pong" | cut -c1-150)"; return; fi
+  inf=$(REDISCLI_AUTH="$auth" timeout 5 redis-cli "${args[@]}" INFO 2>/dev/null | tr -d '\r')
+  ri() { awk -F: -v k="$1" '$1==k{print $2; exit}' <<<"$inf"; }
+
+  # memori: terhadap maxmemory, atau terhadap RAM server bila maxmemory tidak diset
+  local used max mp basis
+  used=$(ri used_memory); max=$(ri maxmemory)
+  if [[ "${max:-0}" -gt 0 ]]; then basis="maxmemory $(human_kb $((max/1024)))"
+  else max=$(( $(meminfo MemTotal) * 1024 )); basis="RAM server (maxmemory tidak diset)"; fi
+  mp=$(pct "${used:-0}" "$max")
+  case "$(level "$mp" "$REDIS_MEM_WARN" "$REDIS_MEM_CRIT")" in
+    down*) bad+=("memori ${mp}% dari $basis");;
+    up\|WARN*) warn=1; info+=("mem $(ri used_memory_human) (${mp}% $basis)!");;
+    *) info+=("mem $(ri used_memory_human) (${mp}%)");;
+  esac
+
+  # persistence: kegagalan simpan = risiko kehilangan data
+  local rdb aof_on aof
+  rdb=$(ri rdb_last_bgsave_status); aof_on=$(ri aof_enabled); aof=$(ri aof_last_write_status)
+  [[ -n "$rdb" && "$rdb" != ok ]] && bad+=("RDB save gagal ($rdb)")
+  [[ "$aof_on" == 1 && "$aof" != ok ]] && bad+=("AOF write gagal ($aof)")
+
+  # replikasi
+  if [[ "$(ri role)" == slave ]]; then
+    [[ "$(ri master_link_status)" != up ]] && bad+=("link ke master $(ri master_link_status)") || info+=("replica link up")
+  fi
+
+  # key terbuang (eviction) & koneksi ditolak sejak run sebelumnya
+  local sf="$STATE_DIR/redis_counters" pe pr de dr ev rj
+  ev=$(ri evicted_keys); rj=$(ri rejected_connections)
+  [[ -f "$sf" ]] && read -r pe pr < "$sf"
+  de=$(( ${ev:-0} - ${pe:-${ev:-0}} )); dr=$(( ${rj:-0} - ${pr:-${rj:-0}} ))
+  (( de < 0 )) && de=0; (( dr < 0 )) && dr=0
+  [[ "$DRY_RUN" != 1 ]] && echo "${ev:-0} ${rj:-0}" > "$sf"
+  (( de > 0 )) && { warn=1; info+=("+$de key di-evict!"); }
+  (( dr > 0 )) && { warn=1; info+=("+$dr koneksi ditolak!"); }
+
+  info+=("$(ri connected_clients) client" "ping ${ms}ms" "v$(ri redis_version)")
+  local label="$unit active"; [[ "$unit" == none ]] && label="$REDIS_HOST:$REDIS_PORT terhubung"
+  if [[ ${#bad[@]} -gt 0 ]]; then push "$TOKEN_REDIS" down "CRITICAL Redis: $(join_list "${bad[@]}") | $(join_list "${info[@]}")" "$ms"
+  elif [[ $warn == 1 ]]; then push "$TOKEN_REDIS" up "WARNING Redis $label, $(join_list "${info[@]}")" "$ms"
+  else push "$TOKEN_REDIS" up "OK Redis $label, $(join_list "${info[@]}")" "$ms"; fi
+}
+
+# ---------------------------------------------------------------------
 # SINKRONISASI WAKTU (A.8.17) — timestamp log hanya sah bila jam akurat
 # ---------------------------------------------------------------------
 check_time() {
@@ -469,7 +639,7 @@ cmd_report() {
     echo
   fi
   zcat -f "${files[@]}" 2>/dev/null | jq -r --argjson s "$since" '
-      select(.epoch >= $s and .type=="check")
+      select(.epoch >= $s and .type=="check" and .status!="disabled")
       | [.check, .status, .severity, (.value // "" | tostring), (.state_change // ""), (.epoch|tostring)] | @tsv' |
   awk -F'\t' -v now="$now" -v since="$since" -v fmt="$fmt" '
     { c=$1; n[c]++; if ($2=="up") up[c]++; if ($3=="warning") w[c]++;
@@ -563,6 +733,12 @@ check_security() {
 
   # b. kondisi yang masih berlangsung
   config_perm_insecure && problems+=("izin config tidak aman")
+  local sec_f sp so
+  for sec_f in "$MYSQL_DEFAULTS_FILE" "$REDIS_PASSWORD_FILE"; do
+    [[ -f "$sec_f" ]] || continue
+    read -r sp so < <(stat -c '%a %U' "$sec_f")
+    [[ "$so" != root || "${sp: -1}" != 0 || "${sp: -2:1}" != 0 ]] && problems+=("izin $(basename "$sec_f") tidak aman (mode $sp, owner $so; harus 600 root)")
+  done
   [[ "$ALLOW_INSECURE_HTTP" == 1 ]] && info+=("PERINGATAN ALLOW_INSECURE_HTTP=1")
 
   # c. event keamanan yang belum ditinjau
@@ -581,6 +757,45 @@ check_security() {
     push "$TOKEN_SECURITY" up "WARNING tidak ada event terbuka | $(IFS='|'; echo "${info[*]}" | sed 's/|/ | /g')" 0
   else
     push "$TOKEN_SECURITY" up "OK tidak ada event keamanan terbuka | $(IFS='|'; echo "${info[*]}" | sed 's/|/ | /g')" 0
+  fi
+}
+
+# ---------------------------------------------------------------------
+# MODE RINGKAS — gabungkan beberapa check jadi 1 monitor Kuma
+# ---------------------------------------------------------------------
+push_group() { # push_group NAMA TOKEN "daftar check" tampilkan_nilai(0/1)
+  local name="$1" token="$2" list="$3" showval="$4"
+  local CHECK="group_$name"
+  local bad=() warn=() ok=() missing=() worst=0 c f st sev val raw body
+  local eC="🔴" eW="⚠️" eO="✅"
+  [[ "${MSG_EMOJI:-1}" != 1 ]] && { eC="[CRIT]"; eW="[WARN]"; eO="[OK]"; }
+  for c in $list; do
+    f="$RUN_DIR/$c"
+    [[ -f "$f" ]] || { missing+=("$c"); continue; }
+    IFS=$'\x1f' read -r st sev val raw < "$f"
+    body="${raw#OK }"; body="${body#WARNING }"; body="${body#CRITICAL }"
+    (( ${#body} > 90 )) && body="${body:0:87}..."
+    case "$sev" in
+      critical) bad+=("$eC $body");;
+      warning)  warn+=("$eW $body");;
+      *) if [[ "$showval" == 1 && -n "$val" ]]; then ok+=("$c $val%"); else ok+=("$c"); fi;;
+    esac
+    [[ "$val" =~ ^[0-9]+$ ]] && (( val > worst )) && worst=$val
+  done
+  local okpart="" n=$(( ${#bad[@]} + ${#warn[@]} ))
+  [[ ${#ok[@]} -gt 0 ]] && okpart="$eO $(IFS='|'; echo "${ok[*]}" | sed 's/|/ · /g')"
+  local parts=("${bad[@]}" "${warn[@]}"); [[ -n "$okpart" ]] && parts+=("$okpart")
+  local joined; joined=$(IFS=$'\x1f'; echo "${parts[*]}" | sed $'s/\x1f/ | /g')
+  local ping="$n"; [[ "$showval" == 1 ]] && ping="$worst"
+
+  if [[ ${#bad[@]} -eq 0 && ${#warn[@]} -eq 0 && ${#ok[@]} -eq 0 ]]; then
+    push "$token" down "CRITICAL tidak ada hasil check ($list)" 0
+  elif [[ ${#bad[@]} -gt 0 ]]; then
+    push "$token" down "CRITICAL $n masalah | $joined" "$ping"
+  elif [[ ${#warn[@]} -gt 0 ]]; then
+    push "$token" up "WARNING $n peringatan | $joined" "$ping"
+  else
+    push "$token" up "OK semua normal | $(IFS='|'; echo "${ok[*]}" | sed 's/|/ · /g')" "$ping"
   fi
 }
 
@@ -634,6 +849,21 @@ cmd_ack() { # ack "catatan review"
 }
 
 # ---------------------------------------------------------------------
+# CHECK DINONAKTIFKAN (mis. server tanpa nginx) — lihat DISABLED_CHECKS
+# ---------------------------------------------------------------------
+is_disabled() { [[ " $DISABLED_CHECKS " == *" $1 "* ]]; }
+
+push_disabled() { # push_disabled CHECK
+  local CHECK="$1" PUSH_DISABLED=1 var="${TOK[$1]}"
+  local name; name=$(tr '[:lower:]' '[:upper:]' <<<"$1")
+  if [[ "$DISABLED_PUSH" == 1 ]]; then
+    push "${!var}" up "DISABLED $name dinonaktifkan di server ini (DISABLED_CHECKS), tidak dimonitor"
+  elif [[ "$DRY_RUN" == 1 && "${QUIET_DETAIL:-0}" != 1 ]]; then
+    printf '%-4s %-8s ping=%-6s %s\n' off info - "[$HOST] $name dinonaktifkan, tidak ada push (Pause monitor ini di Kuma)"
+  fi
+}
+
+# ---------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------
 command -v jq >/dev/null || { echo "jq wajib terinstall" >&2; exit 1; }
@@ -650,19 +880,46 @@ esac
 preflight
 
 declare -A TOK=([cpu]=TOKEN_CPU [ram]=TOKEN_RAM [swap]=TOKEN_SWAP [disk]=TOKEN_DISK [load]=TOKEN_LOAD
-                [time]=TOKEN_TIME [pm2]=TOKEN_PM2 [php]=TOKEN_PHP [nginx]=TOKEN_NGINX [security]=TOKEN_SECURITY)
-checks=("$@"); [[ ${#checks[@]} -eq 0 ]] && checks=(cpu ram swap disk load time pm2 php nginx security)
+                [time]=TOKEN_TIME [pm2]=TOKEN_PM2 [php]=TOKEN_PHP [nginx]=TOKEN_NGINX
+                [mysql]=TOKEN_MYSQL [redis]=TOKEN_REDIS [security]=TOKEN_SECURITY)
+checks=("$@"); explicit=1
+[[ ${#checks[@]} -eq 0 ]] && { checks=(cpu ram swap disk load time pm2 php nginx mysql redis security); explicit=0; }
+
+# mode ringkas: semua check anggota group dijalankan walau token per-check kosong;
+# token Security dipakai untuk monitor gabungan "security", bukan check security tunggal
+COMPACT_CHECKS=""
+if [[ "$MONITOR_MODE" == compact ]]; then
+  COMPACT_CHECKS=" $GROUP_RESOURCE $GROUP_SERVICE $GROUP_SECURITY "
+  TOKEN_SECURITY_GROUP="$TOKEN_SECURITY"; TOKEN_SECURITY=""
+  [[ "$DRY_RUN" == 1 ]] && QUIET_DETAIL=1
+fi
 
 pids=(); run_security=0
 for c in "${checks[@]}"; do
   [[ -z "${TOK[$c]:-}" ]] && { echo "check tidak dikenal: $c" >&2; continue; }
   var="${TOK[$c]}"
-  # lewati check yang token-nya kosong (kecuali DRY_RUN / pm2 per-app)
-  if [[ -z "${!var}" && "$DRY_RUN" != 1 ]] && ! [[ $c == pm2 && -n "$PM2_APP_TOKENS" ]]; then continue; fi
+  # check yang sengaja dinonaktifkan di server ini (DISABLED_CHECKS)
+  if [[ $c != security ]] && is_disabled "$c"; then push_disabled "$c"; continue; fi
+  # check dengan token kosong = tidak dipakai di server ini -> dilewati
+  # (kecuali anggota group mode compact, pm2 dengan token per-app,
+  #  atau disebut langsung saat DRY_RUN, mis. `DRY_RUN=1 kuma-agent.sh nginx`)
+  if [[ -z "${!var}" && "$COMPACT_CHECKS" != *" $c "* ]] && ! [[ $c == pm2 && -n "$PM2_APP_TOKENS" ]]; then
+    if ! [[ "$DRY_RUN" == 1 && $explicit == 1 ]]; then
+      [[ "$DRY_RUN" == 1 ]] && printf '%-4s %-8s %s\n' "-" "skip" "$c (token kosong, tidak dimonitor)"
+      continue
+    fi
+  fi
   [[ $c == security ]] && { run_security=1; continue; }
   if [[ "$DRY_RUN" == 1 ]]; then "check_$c"; else "check_$c" & pids+=($!); fi
 done
 for p in "${pids[@]}"; do wait "$p"; done
 # security terakhir: memverifikasi log setelah semua check selesai menulis
 [[ "${run_security:-0}" == 1 ]] && check_security
+
+if [[ "$MONITOR_MODE" == compact ]]; then
+  QUIET_DETAIL=0
+  push_group resource "$TOKEN_RESOURCE"       "$GROUP_RESOURCE" 1
+  push_group service  "$TOKEN_SERVICE"        "$GROUP_SERVICE"  0
+  push_group security "$TOKEN_SECURITY_GROUP" "$GROUP_SECURITY" 0
+fi
 exit 0

@@ -1,4 +1,4 @@
-# Panduan Penggunaan Kuma Agent 2.1
+# Panduan Penggunaan Kuma Agent 2.2
 
 Panduan langkah demi langkah dari pemasangan sampai audit. Untuk detail teknis dan pemetaan kontrol ISO/IEC 27001:2022, lihat `README.md`.
 
@@ -13,32 +13,34 @@ Daftar isi:
 8. Rutinitas bulanan untuk audit ISO 27001
 9. Pemecahan masalah
 10. Ringkasan perintah
+11. Banyak VM (10–500 VM): mode ringkas, provisioning, deploy massal
 
 ---
 
 ## 1. Persiapan di Uptime Kuma
 
-Buat **10 monitor** per VM. Gunakan nama dan pengaturan seperti tabel di bawah ini.
+Buat **10 monitor** per VM. Gunakan nama dan pengaturan seperti tabel di bawah ini. Ganti `vm-prod-01` dengan hostname VM, karena pesan dari agent diawali `[hostname]`.
 
 | Nama monitor | Tag `jenis` | Heartbeat | Retries |
 |---|---|---|---|
-| `vm-prod-01 · CPU (%)` | resource | 60 | 2 |
-| `vm-prod-01 · RAM (%)` | resource | 60 | 1 |
-| `vm-prod-01 · Swap (%)` | resource | 60 | 1 |
-| `vm-prod-01 · Disk (%)` | resource | 60 | 1 |
-| `vm-prod-01 · Load (%/core)` | resource | 60 | 2 |
-| `vm-prod-01 · Time (offset ms)` | security | 60 | 1 |
-| `vm-prod-01 · PM2 (app online)` | service | 60 | 0 |
-| `vm-prod-01 · PHP (ms)` | service | 60 | 0 |
-| `vm-prod-01 · Nginx (ms)` | service | 60 | 0 |
-| `vm-prod-01 · Security` | security | 60 | 0 |
+| `vm-prod-01 · CPU (%)` | resource | 90 | 2 |
+| `vm-prod-01 · RAM (%)` | resource | 90 | 1 |
+| `vm-prod-01 · Swap (%)` | resource | 90 | 1 |
+| `vm-prod-01 · Disk (%)` | resource | 90 | 1 |
+| `vm-prod-01 · Load (%/core)` | resource | 90 | 2 |
+| `vm-prod-01 · Time (offset ms)` | security | 90 | 1 |
+| `vm-prod-01 · PM2 (app online)` | service | 90 | 1 |
+| `vm-prod-01 · PHP (ms)` | service | 90 | 1 |
+| `vm-prod-01 · Nginx (ms)` | service | 90 | 1 |
+| `vm-prod-01 · Security` | security | 90 | 1 |
 
 Langkah untuk setiap monitor:
 
 1. Klik **Add New Monitor**.
 2. Isi **Monitor Type** dengan **Push**.
 3. Isi **Friendly Name** sesuai tabel.
-4. Isi **Heartbeat Interval** `60` dan **Retries** sesuai tabel.
+4. Isi **Heartbeat Interval** `90`, **Retries** sesuai tabel, dan **Heartbeat Retry Interval** `60`.
+   Agent mengirim tiap 60 detik. Interval 90 memberi kelonggaran supaya kiriman yang telat 1–2 detik tidak tercatat DOWN ("No heartbeat in the time window").
 5. Di **Monitor Group**, pilih `vm-prod-01`. Kalau group belum ada, buat dulu monitor bertipe **Group** dengan nama itu.
 6. Di **Tags**, tambahkan `env: prod`, `role: web`, dan `jenis: …` sesuai tabel.
 7. Di **Notifications**, aktifkan kanal yang dipakai (Telegram, Email, dll).
@@ -109,7 +111,35 @@ PHP_HEALTH_EXPECT="ok"
 NGINX_URL="http://127.0.0.1/"
 ```
 
+### Server yang tidak memakai Nginx, PHP, PM2, dll
+
+Jangan hapus monitornya di Kuma. Nonaktifkan check-nya di config:
+
+```bash
+DISABLED_CHECKS="nginx"            # bisa lebih dari satu: "nginx php pm2"
+DISABLED_PUSH=0
+```
+
+Pilih salah satu cara tampil di Kuma:
+
+| `DISABLED_PUSH` | Di Kuma | Yang perlu dilakukan |
+|---|---|---|
+| `0` (disarankan) | Monitor abu-abu **Paused** | Buka monitor Nginx, klik **Pause**. Agent tidak mengirim apa pun untuk monitor ini. |
+| `1` | Monitor tetap hijau dengan pesan `⏸️ NGINX dinonaktifkan di server ini` | Tidak perlu apa-apa. Token Nginx tetap diisi. |
+
+Dua cara ini sama-sama:
+
+- tidak menjalankan check Nginx sama sekali,
+- tidak menghitung Nginx dalam laporan ketersediaan (`report`) dan group `service` di mode compact,
+- mencatat status `disabled` di audit log, sehingga auditor bisa melihat bahwa check itu sengaja dimatikan dan bukan lupa diisi.
+
+Kalau suatu saat Nginx dipasang, hapus `nginx` dari `DISABLED_CHECKS`. Kalau sebelumnya memakai Pause, klik **Resume** di Kuma.
+
+Mengubah `DISABLED_CHECKS` adalah perubahan config, sehingga monitor Security akan merah. Tutup dengan `sudo kuma-agent.sh ack "Nginx tidak dipakai di server ini, tiket ..."`.
+
 Kalau Kuma memakai sertifikat dari CA internal, isi `KUMA_CA_FILE="/etc/ssl/certs/ca-internal.pem"`.
+
+Server yang tidak memakai Nginx, PHP, atau PM2: kosongkan token check tersebut (misalnya `TOKEN_NGINX=""`) dan jangan buat monitornya di Kuma, atau hapus/pause kalau sudah dibuat. Check dengan token kosong otomatis dilewati. Pada `MONITOR_MODE="compact"`, hapus juga nama check itu dari `GROUP_SERVICE` (misalnya `GROUP_SERVICE="pm2 php"`).
 
 > Penting: setiap kali config diubah, monitor **Security** akan DOWN. Ini disengaja, supaya setiap perubahan konfigurasi tercatat dan ditinjau. Lihat langkah 6.
 
@@ -165,6 +195,7 @@ Di hari biasa tidak ada yang perlu dikerjakan. Agent berjalan sendiri tiap menit
 | 🔴 PHP | `systemctl status php8.3-fpm`, cek `/var/log/php8.3-fpm.log`. |
 | 🔴 Nginx | `nginx -t` untuk melihat baris config yang salah, `systemctl status nginx`. |
 | 🔴 Security | Ikuti langkah 6. |
+| Monitor Nginx/PHP/PM2 merah di server yang memang tidak memakainya | Isi `DISABLED_CHECKS` (bagian 3), lalu Pause monitornya di Kuma. |
 | Semua monitor VM DOWN bersamaan | VM mati, hang, atau jaringannya putus. Cek dari console provider. |
 
 Jadwalkan **Maintenance** di Kuma (Maintenance → Add) sebelum upgrade atau restart terencana, supaya tidak muncul alarm palsu.
@@ -282,6 +313,7 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | PHP `health HTTP 404` | File `health.php` belum ada atau URL-nya salah. |
 | Time selalu DOWN | NTP tidak aktif: `sudo timedatectl set-ntp true`, lalu pasang chrony (`apt install chrony`). |
 | Security DOWN setelah upgrade agent | Normal, config atau versi berubah. Jalankan `security`, lalu `ack` dengan catatan upgrade. |
+| Monitor berkedip DOWN/UP, pesan "No heartbeat in the time window" | Heartbeat Interval di Kuma terlalu ketat. Ubah ke 90 dengan Retries minimal 1. Pastikan timer memakai `OnCalendar` (`systemctl cat kuma-agent.timer`). |
 | `verify` gagal setelah logrotate diubah | Jangan pakai `copytruncate` di logrotate. Kembalikan ke file bawaan `/etc/logrotate.d/kuma-agent`. |
 
 ## 10. Ringkasan perintah
@@ -299,5 +331,134 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `systemctl list-timers kuma-agent.timer` | Cek jadwal run berikutnya |
 | `sudo systemctl stop/start kuma-agent.timer` | Hentikan atau jalankan lagi agent |
 | `sudo bash uninstall.sh [--purge]` | Hapus agent (audit log tetap disimpan) |
+| `python3 fleet/provision.py …` | Buat group, monitor, tag, dan status page untuk banyak VM |
+| `fleet/deploy.sh hosts.csv tokens/ --ticket …` | Pasang atau update agent ke banyak VM lewat SSH |
 
 Nama check: `cpu ram swap disk load time pm2 php nginx security`
+
+---
+
+## 11. Banyak VM (10–500 VM)
+
+Untuk 50 VM, mode detail berarti 500 monitor. Itu terlalu banyak untuk dibuat manual dan sulit dipantau. Untuk kasus ini gunakan tiga alat di bawah.
+
+### 11.1 Mode ringkas: 3 monitor per VM
+
+Dengan `MONITOR_MODE="compact"`, setiap VM cukup punya 3 monitor:
+
+| Monitor | Isi | Nilai di grafik |
+|---|---|---|
+| `vm-prod-01 · Resource` | cpu, ram, swap, disk, load | persentase tertinggi |
+| `vm-prod-01 · Service` | pm2, php, nginx (sesuai VM) | jumlah masalah |
+| `vm-prod-01 · Security` | event keamanan, integritas log, sinkronisasi waktu | jumlah masalah |
+
+Pesannya tetap menyebut penyebab persisnya:
+
+```
+🔴 1 masalah | 🔴 RAM 96.1% (7.5G/7.8G, free 0.3G) | ✅ cpu 23% · swap 4% · disk 71% · load 38%
+⚠️ 1 peringatan | ⚠️ DISK max 83% (/) | ✅ cpu 12% · ram 61% · swap 0% · load 20%
+🔴 1 masalah | 🔴 PM2 2/3 online | bermasalah: queue-worker(errored) | ✅ nginx
+✅ semua normal | pm2 · php · nginx
+```
+
+50 VM jadi 150 monitor. **Audit log di tiap VM tetap mencatat setiap check secara detail**, jadi bukti ISO 27001 dan `report` tidak berkurang.
+
+### 11.2 Siapkan daftar VM
+
+Di laptop admin atau jump host (bukan di VM), lakukan ini:
+
+```bash
+tar xzf kuma-agent.tar.gz && cd kuma-agent/fleet
+pip install -r requirements.txt
+cp hosts.csv.example hosts.csv        # isi 50 VM
+cp common.conf.example common.conf    # setting yang sama untuk semua VM
+```
+
+Isi `hosts.csv`:
+
+```
+host,env,role,services,ssh
+vm-prod-01,prod,web,pm2 php nginx,deploy@10.0.1.11
+vm-prod-02,prod,api,pm2 nginx,deploy@10.0.1.12
+...
+```
+
+### 11.3 Buat semua monitor di Kuma otomatis
+
+```bash
+python3 provision.py --url https://kuma.domain.com --hosts hosts.csv --plan       # cek rencana
+export KUMA_PASSWORD='...'
+python3 provision.py --url https://kuma.domain.com --user admin --hosts hosts.csv \
+        --notification "Telegram Ops"                                             # eksekusi
+```
+
+Script ini membuat struktur berikut di Kuma:
+
+```
+prod                         ← group environment (merah bila ada VM bermasalah)
+├── vm-prod-01               ← group VM
+│   ├── vm-prod-01 · Resource
+│   ├── vm-prod-01 · Service
+│   └── vm-prod-01 · Security
+├── vm-prod-02
+│   └── ...
+staging
+└── ...
+```
+
+Script juga:
+
+- memasang tag `env`, `role`, `jenis`, dan `managed-by` ke semua monitor,
+- memasang notifikasi yang dipilih,
+- membuat **status page per environment**, misalnya `/status/server-prod`, dengan section Keamanan, Layanan, dan Resource,
+- menulis token per VM ke `tokens/<host>.env` (mode 600, **rahasia**).
+
+Aman dijalankan ulang. Monitor yang sudah ada tidak dibuat ganda dan tokennya tidak berubah. Untuk **menambah VM**, cukup tambahkan baris di `hosts.csv` lalu jalankan lagi.
+
+Opsi lain:
+
+- `--mode detail` membuat 10 monitor per VM (monitor service mengikuti kolom `services`).
+- `--otp 123456` dipakai bila akun Kuma memakai 2FA.
+- `--status-page none` melewati pembuatan status page.
+
+> Catatan: `provision.py` dibuat berdasarkan API Uptime Kuma 2.x (dicek terhadap kode versi 2.5.13). Coba dulu dengan 2–3 VM sebelum menjalankan untuk 50 VM.
+
+### 11.4 Pasang agent ke semua VM
+
+Syarat: login SSH memakai key, dan user SSH bisa `sudo` tanpa password.
+
+```bash
+./deploy.sh hosts.csv tokens/ --ticket CHG-2001 --common common.conf --dry-run   # cek rencana
+./deploy.sh hosts.csv tokens/ --ticket CHG-2001 --common common.conf             # eksekusi, 10 VM paralel
+```
+
+Hasilnya seperti ini:
+
+```
+OK     vm-prod-01
+OK     vm-prod-02
+OK*    vm-prod-07  (terpasang, 1 monitor DOWN saat uji — lihat deploy-logs/.../vm-prod-07.log)
+GAGAL  vm-prod-12  (exit 255 — ssh: connect to host 10.0.1.22 port 22: Connection timed out)
+Selesai: 48 berhasil, 1 gagal.
+```
+
+- `OK*` berarti agent terpasang, tapi ada check yang DOWN (misalnya PM2_USER salah). Baca log VM tersebut.
+- Untuk mengulang VM yang gagal: `./deploy.sh hosts.csv tokens/ --ticket CHG-2001 --common common.conf --only vm-prod-12`.
+- Nomor `--ticket` wajib diisi. Nomor ini tercatat di config dan di audit log tiap VM, dan perubahan config dari deploy langsung di-ack atas nama tiket tersebut.
+- Setting dari deploy ditaruh di blok `# >>> kuma-agent fleet >>>` di akhir config. Deploy ulang hanya mengganti blok itu.
+
+**Update agent ke versi baru:** ekstrak paket baru, lalu jalankan `deploy.sh` yang sama dengan tiket baru.
+
+### 11.5 Cara memantau 50 VM di Kuma
+
+- **Dashboard:** tutup (collapse) group environment. Kalau semua hijau, yang terlihat hanya `prod` dan `staging`. Kalau ada yang merah, buka group-nya dan VM yang bermasalah langsung terlihat.
+- **Filter tag:** `jenis: security` menampilkan 50 monitor Security sekaligus. Ini berguna untuk review keamanan harian. `role: db` menampilkan semua server database.
+- **Status page per environment:** untuk layar NOC atau tim. Section Keamanan dan Layanan sengaja ditaruh paling atas.
+- **Notifikasi:** pakai **Resend Notification** untuk monitor Security dan Service, supaya masalah yang belum ditangani diingatkan lagi.
+- **Laporan bulanan:** jalankan `report` di semua VM sekaligus:
+  ```bash
+  while IFS=, read -r host env role svc ssh; do
+    [[ "$host" == host || "$host" == \#* ]] && continue
+    ssh -n "${ssh:-$host}" "sudo kuma-agent.sh report 30 csv" | sed "1!s/^/$host,/;1s/^/host,/" > "laporan-$host.csv"
+  done < hosts.csv
+  ```

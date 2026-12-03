@@ -1,0 +1,9 @@
+# Setting yang sama untuk semua VM. Dipasang oleh deploy.sh --common common.conf
+# (menimpa nilai default di /etc/kuma-agent/kuma-agent.conf). Token TIDAK ditaruh di sini.
+PM2_USER="deploy"
+PM2_BIN="/home/deploy/.nvm/versions/node/v20.11.0/bin/pm2"
+PHP_HEALTH_URL="http://127.0.0.1/health.php"
+PHP_HEALTH_EXPECT="ok"
+NGINX_URL="http://127.0.0.1/"
+DISK_WARN=80;  DISK_CRIT=90
+LOG_SYSLOG="events"

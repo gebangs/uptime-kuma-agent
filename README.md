@@ -1,8 +1,8 @@
 # Kuma Agent — Monitoring VM ke Uptime Kuma
 
-Versi 2.1.0 — disesuaikan dengan kontrol teknis **ISO/IEC 27001:2022 Annex A** (lihat bagian 6). Panduan langkah demi langkah ada di **PANDUAN.md**.
+Versi 2.2.0 — disesuaikan dengan kontrol teknis **ISO/IEC 27001:2022 Annex A** (lihat bagian 6). Panduan langkah demi langkah ada di **PANDUAN.md**. Untuk banyak VM gunakan `MONITOR_MODE="compact"` (3 monitor per VM) dan alat di folder `fleet/` (PANDUAN bagian 11).
 
-Agent bash ringan yang jalan tiap 60 detik (systemd timer) dan mengirim status ke
+Agent bash ringan yang jalan tiap menit tepat di detik :00 (systemd timer) dan mengirim status ke
 **Uptime Kuma** lewat **Push monitor**. Setiap komponen jadi monitor terpisah:
 
 | Monitor | Yang dicek | DOWN jika | Grafik "ping" berisi |
@@ -30,7 +30,7 @@ Untuk setiap check (CPU, RAM, SWAP, DISK, LOAD, TIME, PM2, PHP, NGINX, SECURITY)
 
 1. **Add New Monitor** → Monitor Type: **Push**
 2. Friendly Name: misal `vm-prod-01 · CPU`
-3. Heartbeat Interval: **60** detik, Retries: **1–2** (supaya tidak alarm palsu saat lonjakan sesaat)
+3. Heartbeat Interval: **90** detik (agent kirim tiap 60 detik), Retries: **1–2**, Heartbeat Retry Interval: **60**
 4. Salin URL push. Tokennya adalah bagian setelah `/api/push/`
    `https://kuma.domain.com/api/push/`**`Xk3c9aB2Qp`**`?status=up&msg=OK&ping=`
 5. Simpan.

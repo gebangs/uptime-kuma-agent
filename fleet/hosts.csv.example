@@ -1,0 +1,12 @@
+# host,env,role,services,ssh
+#  host     = nama VM (dipakai sebagai nama group & monitor di Kuma)
+#  env      = environment: prod, staging, dev, ...  (1 group + 1 status page per env)
+#  role     = peran VM: web, api, worker, db, ...    (jadi tag "role")
+#  services = layanan yang dicek, pisah spasi: pm2 php nginx  (kosong = ketiganya)
+#  ssh      = target SSH bila beda dari host, mis. deploy@10.0.1.21 (opsional)
+host,env,role,services,ssh
+vm-prod-01,prod,web,pm2 php nginx,deploy@10.0.1.11
+vm-prod-02,prod,web,pm2 php nginx,deploy@10.0.1.12
+vm-prod-03,prod,api,pm2 nginx,deploy@10.0.1.13
+vm-prod-04,prod,worker,pm2,deploy@10.0.1.14
+vm-stg-01,staging,web,pm2 php nginx,deploy@10.0.2.11

@@ -1,10 +1,12 @@
 [Unit]
-Description=Jalankan Kuma Agent tiap 60 detik
+Description=Jalankan Kuma Agent tiap menit (tepat detik :00)
 
 [Timer]
-OnBootSec=30s
-OnUnitActiveSec=60s
+# Jadwal kalender (bukan OnUnitActiveSec) supaya jarak antar-push tepat 60 detik
+# dan tidak bergeser. Atur Heartbeat Interval di Kuma = 90 detik, Retries >= 1.
+OnCalendar=*-*-* *:*:00
 AccuracySec=1s
+RandomizedDelaySec=0
 
 [Install]
 WantedBy=timers.target
