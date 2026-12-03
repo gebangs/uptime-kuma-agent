@@ -16,11 +16,19 @@ fi
 echo ">> pasang file"
 install -m 0755 kuma-agent.sh /usr/local/bin/kuma-agent.sh
 install -d -m 0750 /etc/kuma-agent /var/lib/kuma-agent
+CONF_MERGED=0
 if [[ -f /etc/kuma-agent/kuma-agent.conf ]]; then
-  echo "   config lama dipertahankan: /etc/kuma-agent/kuma-agent.conf"
+  echo ">> upgrade config: nilai lama dipertahankan, setting baru ditambahkan"
+  before=$(sha256sum /etc/kuma-agent/kuma-agent.conf | cut -d' ' -f1)
+  bash merge-config.sh kuma-agent.conf /etc/kuma-agent/kuma-agent.conf
+  [[ "$before" != "$(sha256sum /etc/kuma-agent/kuma-agent.conf | cut -d' ' -f1)" ]] && CONF_MERGED=1
 else
   install -m 0600 kuma-agent.conf /etc/kuma-agent/kuma-agent.conf
 fi
+# simpan template versi ini sebagai referensi (bukan dipakai agent)
+install -m 0644 kuma-agent.conf /etc/kuma-agent/kuma-agent.conf.example
+install -m 0755 merge-config.sh /usr/local/share/doc/kuma-agent/merge-config.sh 2>/dev/null || {
+  install -d /usr/local/share/doc/kuma-agent && install -m 0755 merge-config.sh /usr/local/share/doc/kuma-agent/merge-config.sh; }
 install -m 0644 kuma-agent.service kuma-agent.timer /etc/systemd/system/
 
 echo ">> audit log & retensi"
@@ -37,6 +45,15 @@ chown root:root /etc/kuma-agent/kuma-agent.conf; chmod 0600 /etc/kuma-agent/kuma
 
 systemctl daemon-reload
 systemctl enable --now kuma-agent.timer
+
+if [[ $CONF_MERGED == 1 ]]; then
+  cat <<'EOF'
+
+PERHATIAN: config ditambah setting baru (lihat blok "Ditambahkan otomatis saat upgrade"
+di akhir /etc/kuma-agent/kuma-agent.conf). Monitor Security akan merah karena config berubah.
+Periksa, sesuaikan bila perlu, lalu:  sudo kuma-agent.sh ack "Upgrade kuma-agent, tiket ..."
+EOF
+fi
 
 cat <<'EOF'
 

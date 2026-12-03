@@ -1,4 +1,4 @@
-# Panduan Penggunaan Kuma Agent 2.4
+# Panduan Penggunaan Kuma Agent 2.5
 
 Panduan langkah demi langkah dari pemasangan sampai audit. Untuk detail teknis dan pemetaan kontrol ISO/IEC 27001:2022, lihat `README.md`.
 
@@ -85,78 +85,117 @@ Buat tag berikut sekali di **Settings → Tags**, lalu pakai di setiap monitor:
 
 Di halaman Dashboard, klik ikon filter di atas daftar monitor, lalu pilih tag. Contohnya `jenis: security` untuk melihat semua monitor keamanan dari seluruh VM sekaligus.
 
-### 0.5a Cara termudah: tulis tag di config VM
+### 0.5a Atur tag dari komputer admin (`tag-sync.py`)
 
-Daripada memasang tag lewat dashboard, tulis tag di config masing-masing VM, lalu pasang ke Kuma dengan satu perintah dari komputer admin.
+Tag dipasang **hanya dari komputer admin**. VM sama sekali tidak terlibat: tidak ada setting tag di VM, tidak ada akses SSH ke VM, dan tidak ada password atau token yang disimpan di mana pun. Cukup Python 3 bawaan, **tanpa `pip install`**.
 
-**1. Di VM**, tambahkan di `/etc/kuma-agent/kuma-agent.conf`:
-
-```bash
-KUMA_TAGS="env:stg role:db"      # format nama:nilai, atau nama saja ("stg db")
-KUMA_TAG_JENIS=1                 # otomatis tambah jenis:resource / service / security
-```
-
-Cek hasilnya:
-
-```bash
-sudo kuma-agent.sh tags
-```
-
-**2. Di komputer admin** (perlu Python 3 dan akses SSH ke VM):
+**1. Satu host**
 
 ```bash
 cd kuma-agent/fleet
-pip install -r requirements.txt
-export KUMA_PASSWORD='password-admin-kuma'
 
-# satu VM
-python3 tag-sync.py --url https://kuma.domain.com --ssh admin@10.0.2.15 --plan   # lihat rencana
-python3 tag-sync.py --url https://kuma.domain.com --ssh admin@10.0.2.15          # terapkan
+# lihat rencana (default, Kuma tidak diubah)
+python3 tag-sync.py --url https://kuma.domain.com --host stg-digit-db --tag env:stg --tag role:db
 
-# semua VM di hosts.csv
-python3 tag-sync.py --url https://kuma.domain.com --hosts hosts.csv
+# terapkan (wajib nomor tiket, lalu ketik "ya" untuk konfirmasi)
+python3 tag-sync.py --url https://kuma.domain.com --host stg-digit-db --tag env:stg --tag role:db \
+        --apply --ticket CHG-1234
 ```
 
-Kalau akun Kuma memakai 2FA, tambahkan `--otp 123456`.
+Password admin Kuma diketik saat diminta. Kalau akun memakai 2FA, kodenya ditanyakan otomatis.
 
-**Kalau komputer admin tidak bisa SSH ke VM**, ambil datanya dulu di VM:
+**2. Banyak host: pakai file inventaris di komputer admin**
+
+Buat `inventaris.csv`:
+
+```csv
+host,env,role,tags
+stg-digit-db,stg,db,
+vm-prod-01,prod,web,tim:payment kritis
+vm-prod-02,prod,web,tim:payment
+```
+
+- `env` dan `role` menjadi tag `env:...` dan `role:...`.
+- Kolom `tags` (opsional) berisi tag tambahan, pisah spasi, format `nama:nilai` atau `nama`.
+- `hosts.csv` dari `fleet/` juga bisa dipakai langsung, karena sudah punya kolom `host`, `env`, dan `role`.
 
 ```bash
-sudo kuma-agent.sh tags > stg-digit-db.json
+python3 tag-sync.py --url https://kuma.domain.com --inventory inventaris.csv
+python3 tag-sync.py --url https://kuma.domain.com --inventory inventaris.csv --apply --ticket CHG-1234
 ```
 
-Salin file JSON itu ke komputer admin, lalu jalankan:
+Simpan `inventaris.csv` di repositori atau folder ISMS tim, supaya setiap perubahan tag tercatat dan bisa direview.
 
-```bash
-python3 tag-sync.py --url https://kuma.domain.com --json stg-digit-db.json
-```
-
-Contoh hasil:
+**Contoh rencana:**
 
 ```
-== stg-digit-db  (env:stg role:db)
-  buat tag 'role'
-  + stg-digit-db · CPU (%): env:stg
-  + stg-digit-db · CPU (%): role:db
-  + stg-digit-db · CPU (%): jenis:resource
-  - stg-digit-db · CPU (%): env:prod
+Kuma: https://kuma.domain.com  |  host: 1  |  perubahan: 15
+  buat tag  role
+  stg-digit-db
+     + env:stg
+     + role:db
+  stg-digit-db · CPU (%)
+     + env:stg
+     + jenis:resource
+     + role:db
+     - env:prod
   ...
-  + stg-digit-db: env:stg
-Selesai: 11 tag dipasang, 1 tag lama dihapus, 2 tag baru dibuat, 0 monitor tidak cocok
+Ini RENCANA saja, Kuma tidak diubah. Terapkan dengan: --apply --ticket <nomor CR>
 ```
 
-**Cara kerjanya:**
+**Monitor mana yang diberi tag?**
 
-- Monitor dikenali dari **token push**, jadi berlaku untuk monitor yang dibuat manual maupun otomatis, apa pun namanya. Yang dikirim dari VM hanya sidik SHA-256 token, bukan token aslinya.
-- Tag di `KUMA_TAGS` dipasang ke semua monitor VM itu **dan** ke group VM-nya.
-- Kalau nilai diubah, misalnya `env:stg` jadi `env:prod`, tag lama otomatis dihapus.
-- Tag lain yang kamu pasang manual di dashboard tidak disentuh.
-- Aman dijalankan berulang. Kalau tidak ada perubahan, tidak ada yang diubah di Kuma.
-- **Password admin Kuma tidak pernah disimpan di VM.** Password hanya dipakai di komputer admin saat perintah dijalankan. Ini penting untuk ISO 27001 (A.5.17, A.8.2): satu VM yang dibobol tidak membuat Kuma ikut jatuh.
+1. Monitor bertipe **Group** yang namanya persis sama dengan host, beserta semua monitor di dalamnya.
+2. Monitor yang namanya diawali `<host> · `, misalnya `stg-digit-db · CPU (%)`.
 
-Jalankan `tag-sync.py` lagi setiap kali `KUMA_TAGS` diubah atau ada VM baru. Mengubah `KUMA_TAGS` juga tercatat sebagai perubahan config, sehingga monitor Security akan merah sampai di-`ack`.
+Tag `jenis` diisi otomatis dari nama monitor:
 
-Pesan `monitor untuk check 'xxx' tidak ditemukan di Kuma (token tidak cocok)` berarti token di config VM berbeda dengan Push URL di Kuma. Periksa token monitor itu.
+- `resource`: CPU, RAM, Swap, Disk, Load, Resource
+- `security`: Time, Security
+- `service`: PM2, PHP, Nginx, MySQL, Redis, Service
+
+Matikan dengan `--no-jenis`. Monitor milik host lain tidak disentuh. Tag yang kamu pasang manual di dashboard juga dibiarkan. Yang dihapus hanya nilai lama dari tag yang dikelola, misalnya `env:prod` saat inventaris berubah menjadi `env:stg`.
+
+**Pengamanan:**
+
+| Pengamanan | Keterangan |
+|---|---|
+| Wajib HTTPS | `http://` ditolak. Sertifikat diverifikasi (`--ca-file` untuk CA internal). |
+| Certificate pinning (opsional) | `--pin-sha256 <sidik>`: hanya mau konek ke server dengan sertifikat itu. Sidik bisa dilihat dengan `openssl s_client -connect kuma.domain.com:443 </dev/null 2>/dev/null \| openssl x509 -outform der \| sha256sum` |
+| Password tidak disimpan | Diketik saat dijalankan. `KUMA_PASSWORD` di environment sengaja diabaikan. Untuk otomasi bisa `--password-file`, tapi hanya diterima kalau mode 600 milik user sendiri. |
+| 2FA | Kode ditanyakan otomatis. |
+| Default hanya rencana | Perubahan butuh `--apply`, `--ticket`, dan konfirmasi "ya". Untuk otomasi tambahkan `--yes`. |
+| Input divalidasi | Nama dan nilai tag hanya boleh huruf, angka, `- _ . /`. |
+| Log perubahan | Setiap perubahan dicatat ke `fleet/logs/tag-sync-YYYYMM.jsonl` (mode 600): waktu, operator, user Kuma, tiket, monitor, tag, dan hasilnya. Simpan log ini sebagai rekaman change management. |
+
+### 0.5b Membersihkan cara lama (bila pernah dipasang)
+
+Versi sebelumnya sempat memakai tag dari config VM (`KUMA_TAGS`), user SSH `kumasync` di VM, dan `kuma-tag-sync` di server Kuma. Semua itu sudah tidak dipakai. Kalau pernah dipasang, bersihkan supaya tidak ada akses atau token yang tertinggal.
+
+**Di setiap VM** yang pernah menjalankan `setup-tag-access.sh`:
+
+```bash
+sudo rm -f /etc/sudoers.d/kuma-agent-tags
+sudo userdel -r kumasync          # menghapus user dan /var/lib/kumasync
+id kumasync                       # harus: no such user
+```
+
+Baris `KUMA_TAGS` dan `KUMA_TAG_JENIS` di `/etc/kuma-agent/kuma-agent.conf` boleh dihapus. Agent 2.5 tidak memakainya lagi. Setelah itu jalankan `sudo kuma-agent.sh ack "Hapus akses tag-sync lama, tiket ..."`.
+
+**Di server Kuma** yang pernah menjalankan `install-kuma-server.sh`:
+
+```bash
+sudo systemctl disable --now kuma-tag-sync.timer
+sudo rm -f /etc/systemd/system/kuma-tag-sync.service /etc/systemd/system/kuma-tag-sync.timer
+sudo systemctl daemon-reload
+sudo rm -f /usr/local/sbin/kuma-tag-sync
+sudo rm -rf /opt/kuma-tag-sync
+sudo rm -rf /etc/kuma-tag-sync          # berisi token sesi dan SSH key
+```
+
+Simpan dulu `/var/log/kuma-tag-sync/audit.log` sebagai rekaman, baru hapus foldernya.
+
+**Penting:** token sesi yang pernah disimpan di `/etc/kuma-tag-sync/session.token` tetap berlaku walaupun file-nya sudah dihapus, kalau sempat tersalin. Untuk membatalkannya, **ganti password admin Kuma** (Settings → Security → Change Password).
 
 ### 0.6 Reverse Proxy
 
@@ -283,6 +322,7 @@ Pakai cara ini kalau `install.sh` tidak bisa dijalankan, misalnya karena server 
 | `kuma-agent.service` | `/etc/systemd/system/kuma-agent.service` | 0644 | Service systemd |
 | `kuma-agent.timer` | `/etc/systemd/system/kuma-agent.timer` | 0644 | Jadwal tiap menit |
 | `kuma-agent.logrotate` | `/etc/logrotate.d/kuma-agent` | 0644 | Retensi audit log 400 hari |
+| `merge-config.sh` | dijalankan dari folder paket | – | Menggabungkan setting baru saat upgrade (bagian 2.2) |
 | `README.md`, `PANDUAN.md` | `/usr/local/share/doc/kuma-agent/` | 0644 | Dokumentasi |
 
 Folder yang dibuat agent:
@@ -332,14 +372,70 @@ systemctl enable --now kuma-agent.timer    # baru nyalakan
 systemctl list-timers kuma-agent.timer     # NEXT harus di detik :00
 ```
 
-**Upgrade manual** cukup dengan mengganti program dan file systemd. Config dan audit log jangan disentuh:
+**Upgrade manual**: ganti program dan file systemd, lalu gabungkan setting baru ke config lama. Audit log jangan disentuh:
 
 ```bash
 install -m 0755 kuma-agent.sh /usr/local/bin/kuma-agent.sh
 install -m 0644 kuma-agent.service kuma-agent.timer /etc/systemd/system/
+bash merge-config.sh kuma-agent.conf /etc/kuma-agent/kuma-agent.conf    # lihat bagian 2.2
 systemctl daemon-reload && systemctl restart kuma-agent.timer
 kuma-agent.sh --version
 ```
+
+### 2.2 Upgrade ke versi baru (config lama tetap aman)
+
+Cukup jalankan installer versi baru seperti biasa:
+
+```bash
+tar xzf kuma-agent.tar.gz && cd kuma-agent
+sudo bash install.sh
+```
+
+Yang terjadi pada config `/etc/kuma-agent/kuma-agent.conf`:
+
+| Setting | Yang dilakukan |
+|---|---|
+| Sudah ada di config lama (token, URL, threshold, PM2_USER, dll) | **Tidak diubah sama sekali**, nilai dan posisinya tetap |
+| Baru di versi ini (misalnya `DISABLED_CHECKS`, `TOKEN_MYSQL`) | **Ditambahkan** beserta komentarnya, dengan nilai bawaan |
+| Ada di config lama tapi tidak dikenal versi baru | Dibiarkan, hanya dilaporkan |
+| Blok `# >>> kuma-agent fleet >>>` dari `deploy.sh` | Tetap paling akhir, sehingga nilainya tetap yang berlaku |
+
+Sebelum diubah, config lama otomatis **dibackup** ke `/etc/kuma-agent/kuma-agent.conf.bak-<tanggal>` (mode 600). Template lengkap versi baru disimpan di `/etc/kuma-agent/kuma-agent.conf.example` sebagai referensi.
+
+Setting baru dikumpulkan di akhir config dalam satu blok:
+
+```bash
+# =====================================================================
+# Ditambahkan otomatis saat upgrade ke kuma-agent 2.4.0 (2026-12-03T14:47:18+07:00)
+# Nilai di bawah adalah bawaan versi baru. Setting lama di atas tidak diubah.
+# Ubah sesuai kebutuhan, lalu: sudo kuma-agent.sh ack "Upgrade config ..."
+# =====================================================================
+# CHECK YANG TIDAK DIPAKAI DI SERVER INI ...
+DISABLED_CHECKS=""
+...
+```
+
+Setelah upgrade:
+
+1. Buka config, periksa blok "Ditambahkan otomatis", dan isi setting baru yang ingin dipakai (misalnya `DISABLED_CHECKS`).
+2. Cek hasilnya: `sudo DRY_RUN=1 kuma-agent.sh`
+3. Monitor Security akan merah karena config berubah. Tutup dengan:
+   `sudo kuma-agent.sh ack "Upgrade kuma-agent ke 2.4.0, tiket CHG-..."`
+
+**Ingin melihat dulu apa yang akan ditambahkan, tanpa mengubah apa pun?**
+
+```bash
+sudo bash merge-config.sh kuma-agent.conf /etc/kuma-agent/kuma-agent.conf --dry-run
+```
+
+**Ingin kembali ke config sebelum upgrade?**
+
+```bash
+ls /etc/kuma-agent/kuma-agent.conf.bak-*
+sudo cp -p /etc/kuma-agent/kuma-agent.conf.bak-20261203144718 /etc/kuma-agent/kuma-agent.conf
+```
+
+Upgrade lewat `fleet/deploy.sh` memakai cara yang sama, karena `deploy.sh` menjalankan `install.sh` di setiap VM. Bedanya, `deploy.sh` langsung melakukan `ack` dengan nomor tiket yang diberikan.
 
 ## 3. Mengisi konfigurasi
 
@@ -729,7 +825,6 @@ Untuk tinjauan tahunan atau management review, buat laporan 365 hari dengan `rep
 | `sudo kuma-agent.sh ack "catatan"` | Tandai event sudah ditinjau (tercatat di audit log) |
 | `sudo kuma-agent.sh verify` | Cek integritas seluruh audit log |
 | `sudo kuma-agent.sh quarantine "catatan"` | Amankan audit log yang rusak, mulai log baru |
-| `sudo kuma-agent.sh tags` | Tampilkan tag dari `KUMA_TAGS` (dipakai `fleet/tag-sync.py`) |
 | `sudo kuma-agent.sh report [hari] [csv]` | Laporan ketersediaan, kapasitas, insiden, dan keamanan |
 | `kuma-agent.sh --version` | Versi agent |
 | `systemctl list-timers kuma-agent.timer` | Cek jadwal run berikutnya |
